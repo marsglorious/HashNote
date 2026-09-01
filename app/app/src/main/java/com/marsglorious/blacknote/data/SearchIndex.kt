@@ -13,6 +13,8 @@ import android.database.sqlite.SQLiteDatabase
  * All access is serialised (`@Synchronized`); SQLiteDatabase is itself thread-safe, but this
  * mirrors the single-connection mutex the Rust version used and keeps [retain] atomic.
  */
+private val WHITESPACE_REGEX = Regex("\\s+")
+
 class SearchIndex(dbPath: String) {
 
     private val db: SQLiteDatabase =
@@ -29,10 +31,13 @@ class SearchIndex(dbPath: String) {
                 label    TEXT,
                 tags     TEXT,
                 modified INTEGER,
-                created  INTEGER
+                created  INTEGER,
+                rating   TEXT
             )
             """.trimIndent()
         )
+        // Migrate existing databases that predate the rating column.
+        runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN rating TEXT") }
     }
 
     @Synchronized
@@ -81,13 +86,19 @@ class SearchIndex(dbPath: String) {
     fun query(q: String, limit: UInt): List<NoteMeta> {
         val trimmed = q.trim()
         if (trimmed.isEmpty()) return allSorted(limit)
-        val terms = trimmed.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val terms = trimmed.lowercase().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+
+        // Pre-filter with LIKE so we only load bodies of rows that could possibly match,
+        // instead of pulling the full body of every note into memory before scoring.
+        val likeClause = terms.indices.joinToString(" OR ") { "(title LIKE ? OR label LIKE ? OR body LIKE ?)" }
+        val params = terms.flatMap { t -> listOf("%$t%", "%$t%", "%$t%") }.toTypedArray()
 
         val scored = ArrayList<Pair<Long, NoteMeta>>()
         db.rawQuery(
-            "SELECT path, parent, title, body, modified, created, tags, label FROM notes",
-            null,
+            "SELECT path, parent, title, body, modified, created, tags, label FROM notes WHERE $likeClause",
+            params,
         ).use { c ->
+
             while (c.moveToNext()) {
                 val body = c.getString(3) ?: ""
                 val title = c.getString(2) ?: ""

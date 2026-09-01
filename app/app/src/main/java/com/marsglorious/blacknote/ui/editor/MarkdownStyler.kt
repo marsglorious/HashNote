@@ -10,6 +10,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
+import com.marsglorious.blacknote.data.NoteRating
 import com.marsglorious.blacknote.ui.theme.MdColors
 
 /**
@@ -48,7 +49,7 @@ class MarkdownVisualTransformation : VisualTransformation {
  * Handles per-line: # headings, - / * bullets, N. ordered items, > blockquotes.
  * Handles inline: **bold**, __bold__, *italic*, _italic_, ~~strike~~, `code`, <u>...</u>.
  */
-fun renderMarkdown(src: String, onWikiLink: ((String) -> Unit)? = null): AnnotatedString =
+fun renderMarkdown(src: String, onWikiLink: ((String) -> Unit)? = null, onHashtag: ((String) -> Unit)? = null): AnnotatedString =
     AnnotatedString.Builder().apply {
         val lines = src.split('\n')
         var firstOut = true
@@ -70,19 +71,19 @@ fun renderMarkdown(src: String, onWikiLink: ((String) -> Unit)? = null): Annotat
                     start, length,
                 )
             } else {
-                renderLine(raw, onWikiLink)
+                renderLine(raw, onWikiLink, onHashtag)
             }
         }
     }.toAnnotatedString()
 
-private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((String) -> Unit)? = null) {
+private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((String) -> Unit)? = null, onHashtag: ((String) -> Unit)? = null) {
     // Heading: # … ###### …
     var level = 0
     while (level < 6 && level < line.length && line[level] == '#') level++
     if (level > 0 && level < line.length && line[level] == ' ') {
         val rest = line.substring(level + 1)
         val start = length
-        renderInline(rest, onWikiLink)
+        renderInline(rest, onWikiLink, onHashtag)
         val end = length
         val size = when (level) {
             1 -> 26.sp; 2 -> 22.sp; 3 -> 19.sp; 4 -> 17.sp; 5 -> 16.sp; else -> 15.sp
@@ -101,7 +102,7 @@ private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((Strin
         append("│ ")
         addStyle(SpanStyle(color = MdColors.Accent), start, start + 1)
         val inStart = length
-        renderInline(line.substring(2), onWikiLink)
+        renderInline(line.substring(2), onWikiLink, onHashtag)
         addStyle(SpanStyle(color = MdColors.OnSurfaceDim), inStart, length)
         return
     }
@@ -113,7 +114,7 @@ private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((Strin
             SpanStyle(color = MdColors.Accent, fontWeight = FontWeight.Bold),
             markerStart, markerStart + 1,
         )
-        renderInline(line.substring(2), onWikiLink)
+        renderInline(line.substring(2), onWikiLink, onHashtag)
         return
     }
     // Ordered list
@@ -126,7 +127,7 @@ private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((Strin
             androidx.compose.ui.text.SpanStyle(color = MdColors.Accent, fontWeight = FontWeight.Medium),
             markerStart, length,
         )
-        renderInline(line.substring(k + 2), onWikiLink)
+        renderInline(line.substring(k + 2), onWikiLink, onHashtag)
         return
     }
     // Horizontal rule
@@ -136,13 +137,14 @@ private fun AnnotatedString.Builder.renderLine(line: String, onWikiLink: ((Strin
         addStyle(SpanStyle(color = MdColors.OnSurfaceFaint), start, length)
         return
     }
-    renderInline(line, onWikiLink)
+    renderInline(line, onWikiLink, onHashtag)
 }
 
-private fun AnnotatedString.Builder.renderInline(line: String, onWikiLink: ((String) -> Unit)? = null) {
+private fun AnnotatedString.Builder.renderInline(line: String, onWikiLink: ((String) -> Unit)? = null, onHashtag: ((String) -> Unit)? = null) {
     var i = 0
     while (i < line.length) {
         when {
+            line.startsWith("\\~", i) -> { append('≈'); i += 2 }
             line.startsWith("[[", i) ->
                 consumeWiki(line, i, onWikiLink)?.let { i = it } ?: run { append(line[i]); i++ }
             line[i] == '[' ->
@@ -150,7 +152,7 @@ private fun AnnotatedString.Builder.renderInline(line: String, onWikiLink: ((Str
             line.startsWith("https://", i) || line.startsWith("http://", i) ->
                 consumeBareUrl(line, i)?.let { i = it } ?: run { append(line[i]); i++ }
             line[i] == '#' && (i == 0 || !line[i - 1].let { it.isLetterOrDigit() || it == '_' }) ->
-                consumeHashtag(line, i)?.let { i = it } ?: run { append(line[i]); i++ }
+                consumeHashtag(line, i, onHashtag)?.let { i = it } ?: run { append(line[i]); i++ }
             line.startsWith("**", i) -> consumePair(line, i, "**",
                 SpanStyle(fontWeight = FontWeight.Bold)
             )?.let { i = it } ?: run { append(line[i]); i++ }
@@ -225,18 +227,26 @@ private fun AnnotatedString.Builder.consumeWebLink(line: String, i: Int): Int? {
     return cp + 1
 }
 
-private fun AnnotatedString.Builder.consumeHashtag(line: String, i: Int): Int? {
+private fun AnnotatedString.Builder.consumeHashtag(line: String, i: Int, onHashtag: ((String) -> Unit)? = null): Int? {
     var end = i + 1
     while (end < line.length && (line[end].isLetterOrDigit() || line[end] == '_' || line[end] == '-' || line[end] == '/')) end++
     if (end == i + 1) return null
     val tag = line.substring(i, end)
     if (tag.substring(1).all { it.isDigit() }) return null
     val tagName = tag.substring(1).lowercase()
-    val color = MdColors.hashtagColor(tagName)
+    val rating = NoteRating.fromKey(tagName)
+    val color = if (rating != null) MdColors.ratingColor(rating) else MdColors.hashtagColor(tagName)
+    val bgAlpha = if (rating != null) 0.38f else 0.18f
     val start = length
-    append(tag)
+    if (onHashtag != null) {
+        pushLink(androidx.compose.ui.text.LinkAnnotation.Clickable("hashtag") { onHashtag(tagName) })
+        append(tag)
+        pop()
+    } else {
+        append(tag)
+    }
     addStyle(
-        SpanStyle(color = color, background = color.copy(alpha = 0.30f), fontWeight = FontWeight.SemiBold),
+        SpanStyle(color = color, background = color.copy(alpha = bgAlpha), fontWeight = FontWeight.SemiBold),
         start, length,
     )
     return end
@@ -270,6 +280,83 @@ private fun AnnotatedString.Builder.consumeTag(
     append(inner)
     addStyle(style, start, length)
     return closeAt + close.length
+}
+
+/** A discrete rendering unit in the read view — either a prose block, an embedded image, or a table. */
+sealed class RenderBlock {
+    data class Prose(val text: String) : RenderBlock()
+    data class MdImage(val alt: String, val path: String) : RenderBlock()
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : RenderBlock()
+}
+
+private val imageLineRegex = Regex("""^!\[([^\]]*)\]\(([^)]+)\)\s*$""")
+private val bareUrlRegex = Regex("""https?://\S+""")
+
+private fun parseCells(line: String): List<String> {
+    val s = line.trim()
+    val content = if (s.startsWith("|")) s.drop(1) else s
+    val end = if (content.endsWith("|")) content.dropLast(1) else content
+    return end.split("|").map { it.trim() }
+}
+
+private fun isSeparatorLine(line: String): Boolean {
+    val s = line.trim()
+    if (!s.startsWith("|")) return false
+    val cells = parseCells(s)
+    return cells.isNotEmpty() && cells.all { cell ->
+        val c = cell.trim().trimStart(':').trimEnd(':')
+        c.isNotEmpty() && c.all { it == '-' }
+    }
+}
+
+private fun parseTable(lines: List<String>): RenderBlock.Table? {
+    if (lines.size < 2) return null
+    val sepIdx = lines.indexOfFirst { isSeparatorLine(it) }
+    if (sepIdx < 0) return null
+    val headers = if (sepIdx > 0) parseCells(lines[sepIdx - 1]) else emptyList()
+    val rows = lines.subList(sepIdx + 1, lines.size).map { parseCells(it) }
+    if (headers.isEmpty() && rows.isEmpty()) return null
+    return RenderBlock.Table(headers, rows)
+}
+
+fun splitIntoBlocks(src: String): List<RenderBlock> {
+    val blocks = mutableListOf<RenderBlock>()
+    val prose = StringBuilder()
+    val tableLines = mutableListOf<String>()
+
+    fun flushProse() {
+        if (prose.isNotEmpty()) { blocks += RenderBlock.Prose(prose.toString()); prose.clear() }
+    }
+    fun flushTable() {
+        if (tableLines.isEmpty()) return
+        val lines = tableLines.toList(); tableLines.clear()
+        val t = parseTable(lines)
+        if (t != null) blocks += t
+        else lines.forEach { prose.append(if (prose.isEmpty()) it else "\n$it") }
+    }
+
+    for (line in src.split('\n')) {
+        val m = imageLineRegex.matchEntire(line)
+        val path = m?.groupValues?.get(2)
+        when {
+            m != null && path != null && !path.startsWith("http://") && !path.startsWith("https://") -> {
+                flushProse(); flushTable()
+                blocks += RenderBlock.MdImage(m.groupValues[1], path)
+            }
+            line.trim().startsWith("|") -> {
+                flushProse()
+                tableLines += line
+            }
+            else -> {
+                flushTable()
+                if (prose.isNotEmpty()) prose.append('\n')
+                prose.append(line)
+            }
+        }
+    }
+    flushTable()
+    flushProse()
+    return blocks
 }
 
 /**
@@ -413,9 +500,11 @@ private fun AnnotatedString.Builder.applyHashtags(src: String) {
         while (end < src.length && isHashtagChar(src[end])) end++
         if (end > start && !src.substring(start, end).all { it.isDigit() }) {
             val tagName = src.substring(start, end).lowercase()
-            val color = MdColors.hashtagColor(tagName)
+            val rating = NoteRating.fromKey(tagName)
+            val color = if (rating != null) MdColors.ratingColor(rating) else MdColors.hashtagColor(tagName)
+            val bgAlpha = if (rating != null) 0.38f else 0.18f
             addStyle(
-                SpanStyle(color = color, background = color.copy(alpha = 0.30f), fontWeight = FontWeight.SemiBold),
+                SpanStyle(color = color, background = color.copy(alpha = bgAlpha), fontWeight = FontWeight.SemiBold),
                 i, end,
             )
         }
@@ -476,8 +565,7 @@ private fun AnnotatedString.Builder.consumeBareUrl(line: String, i: Int): Int? {
 }
 
 private fun AnnotatedString.Builder.applyBareUrls(src: String) {
-    val urlRegex = Regex("""https?://\S+""")
-    for (m in urlRegex.findAll(src)) {
+    for (m in bareUrlRegex.findAll(src)) {
         var end = m.range.last + 1
         while (end > m.range.first + 8 && src[end - 1] in listOf('.', ',', ';', ':', '!', '?')) end--
         addStyle(SpanStyle(color = MdColors.Accent, textDecoration = TextDecoration.Underline), m.range.first, end)

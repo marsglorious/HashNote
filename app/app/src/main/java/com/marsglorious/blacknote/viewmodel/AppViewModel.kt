@@ -495,11 +495,10 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         if (quoteTagScanDone) return
         quoteTagScanDone = true
         viewModelScope.launch {
-            val tagRegex = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
             val patched = mutableListOf<Note>()
             for (note in _ui.value.tree.notes) {
                 val body = repo.read(note.path) ?: continue
-                val existing = tagRegex.findAll(body).map { it.groupValues[1].lowercase() }.toHashSet()
+                val existing = HASHTAG_REGEX.findAll(body).map { it.groupValues[1].lowercase() }.toHashSet()
                 val needed = detectQuoteTags(body).filter { it.lowercase() !in existing }
                 if (needed.isEmpty()) continue
                 val trimmed = body.trimEnd()
@@ -863,7 +862,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     /** True for the auto-generated default names ("Untitled", "Untitled 2", …). */
     private fun isDefaultUntitled(title: String): Boolean =
-        Regex("""^Untitled( \d+)?$""").matches(title)
+        UNTITLED_REGEX.matches(title)
 
     internal fun openNoteRaw(path: String, parent: String, raw: String, fileName: String = "") {
         // Title is the on-disk file name (minus .md). Body is whatever's in the file —
@@ -986,8 +985,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         // the file (that would bump its modified date and reorder the list) nor rename it.
         // Inject any missing quote hashtags into the body before saving so they land
         // on disk in one write and appear immediately in the list — not during editing.
-        val tagRegex = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
-        val existingTags = tagRegex.findAll(bodyText).map { it.groupValues[1].lowercase() }.toHashSet()
+        val existingTags = HASHTAG_REGEX.findAll(bodyText).map { it.groupValues[1].lowercase() }.toHashSet()
         val missingQuoteTags = detectQuoteTags(bodyText).filter { it.lowercase() !in existingTags }
         val finalBodyText = if (missingQuoteTags.isNotEmpty()) {
             val trimmed = bodyText.trimEnd()
@@ -1480,8 +1478,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val s = _ui.value
         val body = s.editingBody.text
         val title = s.editingTitle.text
-        val tagRegex = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
-        val existingLower = tagRegex.findAll("$body $title")
+        val existingLower = HASHTAG_REGEX.findAll("$body $title")
             .map { it.groupValues[1].lowercase() }
             .toHashSet()
         val suggestions = rankHashtagSuggestions(s.tree.notes, body, title, emptySet(), alwaysInclude = existingLower)
@@ -1554,7 +1551,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         return agg.entries
             .filter { it.key !in excludeTags }
             .map { (key, a) ->
-                val tagWords = key.split(Regex("[^a-z0-9_/-]+")).filter { it.length >= 3 }
+                val tagWords = key.split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
                 val tagStemSet = (listOf(key) + tagWords).map { stem(it) }.toHashSet()
                 val tagSynStemSet = tagStemSet.flatMap { synonymStemsOf(it) }.toHashSet() - tagStemSet
 
@@ -1606,7 +1603,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     /** Split text into lowercase word tokens (≥3 chars) for similarity/mention analysis. */
     private fun wordsOf(text: String): List<String> =
-        text.lowercase().split(Regex("[^a-z0-9_/-]+")).filter { it.length >= 3 }
+        text.lowercase().split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
 
     fun closeHashtagPicker() {
         _ui.update { it.copy(hashtagPickerOpen = false, hashtagSuggestions = emptyList()) }
@@ -1667,8 +1664,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     fun toggleHashtag(tag: String) {
         val cur = _ui.value.editingBody
         val tagLower = tag.lowercase()
-        val inNote = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
-            .findAll(cur.text)
+        val inNote = HASHTAG_REGEX.findAll(cur.text)
             .any { it.groupValues[1].lowercase() == tagLower }
 
         val newText: String
@@ -1727,6 +1723,10 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     }
 
     companion object {
+        internal val HASHTAG_REGEX = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
+        private val UNTITLED_REGEX = Regex("""^Untitled( \d+)?$""")
+        private val WORD_SPLIT_REGEX = Regex("[^a-z0-9_/-]+")
+
         const val PREF_SORT_MODE = "ui_sort_mode"
         const val PREF_LIST_MODE = "ui_list_mode"
         const val PREF_EXPANDED = "ui_expanded_folders"

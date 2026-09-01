@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.net.toUri
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -69,8 +71,9 @@ open class FileStore(private val ctx: Context) {
         val dest = File(targetDir, source.name)
         return if (source.renameTo(dest)) dest
         else runCatching {
-            dest.writeText(source.readText())
-            if (dest.exists()) { source.delete(); dest } else null
+            source.copyTo(dest, overwrite = true)
+            source.delete()
+            dest
         }.getOrNull()
     }
 
@@ -86,6 +89,27 @@ open class FileStore(private val ctx: Context) {
         val dest = File(file.parent ?: return null, newName)
         return if (file.renameTo(dest)) dest else null
     }
+
+    /**
+     * Copy an image from a content URI into the note's attachments folder.
+     * Returns the filename (e.g. "photo.jpg") on success, null on failure.
+     * The attachment folder is created at {noteParentPath}/attachments/ automatically.
+     */
+    open fun copyUriToAttachments(uri: Uri, noteParentPath: String): String? = runCatching {
+        val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
+        val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "jpg"
+        val displayName = ctx.contentResolver.query(
+            uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+        )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        val baseName = displayName?.substringBeforeLast('.').takeIf { !it.isNullOrBlank() }
+            ?: "image_${System.currentTimeMillis()}"
+        val attachDir = File(noteParentPath, "attachments").also { it.mkdirs() }
+        var dest = File(attachDir, "$baseName.$ext")
+        var counter = 1
+        while (dest.exists()) { dest = File(attachDir, "${baseName}_$counter.$ext"); counter++ }
+        ctx.contentResolver.openInputStream(uri)?.use { it.copyTo(dest.outputStream()) }
+        if (dest.exists() && dest.length() > 0) dest.name else null
+    }.getOrNull()
 
     private fun safUriToPath(uriString: String): String? =
         safUriToFilePath(uriString.toUri())

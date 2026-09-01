@@ -189,8 +189,7 @@ open class NoteRepository(
 
     open suspend fun setRating(path: String, parent: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean =
         withContext(Dispatchers.IO) {
-            val file = java.io.File(path)
-            val text = runCatching { file.readText() }.getOrNull() ?: return@withContext false
+            val text = fs.readTextOrNull(path) ?: return@withContext false
             val updated = applyRatingToBody(text, rating)
             write(path, parent, updated, existingCreatedMillis)
         }
@@ -435,15 +434,18 @@ internal fun foldersFromNotes(notes: List<Note>, rootPath: String): List<FolderI
     }.sortedBy { it.path }
 }
 
+private val RATING_ALT = NoteRating.entries.joinToString("|") { it.key }
+private val RATING_STANDALONE_PATTERN = Regex("^#($RATING_ALT)$", RegexOption.IGNORE_CASE)
+private val RATING_TOKEN_PATTERN = Regex("""(?<![A-Za-z0-9_/-])#($RATING_ALT)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
+
 /**
  * Apply or remove a rating hashtag in a note body.
  * Removes all existing rating hashtags (standalone lines and inline tokens, case-insensitive),
  * then appends the new rating at the bottom — or returns the cleaned body if rating is null.
  */
 internal fun applyRatingToBody(text: String, rating: NoteRating?): String {
-    val ratingAlt = NoteRating.entries.joinToString("|") { it.key }
-    val standalonePattern = Regex("^#($ratingAlt)$", RegexOption.IGNORE_CASE)
-    val tokenPattern = Regex("""(?<![A-Za-z0-9_/-])#($ratingAlt)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
+    val standalonePattern = RATING_STANDALONE_PATTERN
+    val tokenPattern = RATING_TOKEN_PATTERN
     val lines = text.trimEnd().lines()
         .filter { !it.trim().matches(standalonePattern) }
     val cleaned = lines.joinToString("\n")

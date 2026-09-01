@@ -1,6 +1,9 @@
 package com.marsglorious.blacknote.ui.editor
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -10,12 +13,19 @@ import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.core.spring
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Close
@@ -60,34 +70,166 @@ import com.marsglorious.blacknote.viewmodel.AppViewModel
 import com.marsglorious.blacknote.viewmodel.EditorMode
 import com.marsglorious.blacknote.viewmodel.HashtagSuggestion
 import com.marsglorious.blacknote.viewmodel.UiState
+import com.marsglorious.blacknote.viewmodel.noteComparator
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
+
+private val ratingDetectRegex: Regex = run {
+    val alt = com.marsglorious.blacknote.data.NoteRating.entries.joinToString("|") { it.key }
+    Regex("""(?<![A-Za-z0-9_/-])#($alt)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
+}
 
 @Composable
 fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
     BackHandler { onBack() }
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) viewModel.insertImage(uri) }
+    val isReader = state.editorMode == EditorMode.RENDER
     Column(
         Modifier
             .fillMaxSize()
-            .background(MdColors.Background)
+            .background(if (isReader) MdColors.ReaderBackground else MdColors.Background)
             .windowInsetsPadding(WindowInsets.systemBars)
             .imePadding(),
     ) {
+        // Page info: current position and total within the active reader context
+        val (pageNum, pageTotal) = remember(
+            state.editingPath, state.readerContext, state.tree.notes, state.sortMode, state.pinned, state.editingParent,
+        ) {
+            val ctx = state.readerContext ?: return@remember 0 to 0
+            val currentPath = state.editingPath ?: return@remember 0 to 0
+            val comp = noteComparator(state.sortMode, state.pinned)
+            val pool = state.tree.notes.filter { n -> n.matchesContext(ctx) }.sortedWith(comp)
+            val idx = pool.indexOfFirst { it.path == currentPath }
+            if (idx < 0) 0 to 0 else (idx + 1) to pool.size
+        }
+
+        val currentRating = remember(state.editingBody.text) {
+            ratingDetectRegex.find(state.editingBody.text)
+                ?.groupValues?.get(1)
+                ?.let { com.marsglorious.blacknote.data.NoteRating.fromKey(it) }
+        }
         EditorTopBar(
             onBack = onBack,
             mode = state.editorMode,
             onToggleMode = { viewModel.toggleEditorMode() },
-            onShare = { viewModel.shareCurrentNote() },
+            readerContext = state.readerContext,
+            onClearContext = { viewModel.setReaderContext(state.readerContext) },
+            pageNum = pageNum,
+            pageTotal = pageTotal,
             savingHint = if (state.isSaving) "saving…" else null,
+            rating = currentRating,
+            onSetRating = { r -> viewModel.setRatingInEditor(r) },
         )
         Spacer(Modifier.height(6.dp))
         if (state.editorMode == EditorMode.RENDER) {
-            RenderView(
-                title = state.editingTitle.text,
-                body = state.editingBody.text,
-                modifier = Modifier.weight(1f),
-                onWikiLink = { viewModel.openWikiLink(it) },
-            )
+            val coroutineScope = rememberCoroutineScope()
+            val offsetX = remember { Animatable(0f) }
+            val screenWidthPx = with(LocalDensity.current) {
+                LocalConfiguration.current.screenWidthDp.dp.toPx()
+            }
+            val swipeThresholdPx = with(LocalDensity.current) { 55.dp.toPx() }
+            var isTransitioning by remember { mutableStateOf(false) }
+            var slideTargetX by remember { mutableStateOf(0f) }
+            var outgoingTitle by remember { mutableStateOf("") }
+            var outgoingBody by remember { mutableStateOf("") }
+            var outgoingParentPath by remember { mutableStateOf("") }
+            var transitionStartPath by remember { mutableStateOf<String?>(null) }
+            var slideOutVersion by remember { mutableStateOf(0) }
+
+            // End the transition only after BOTH animation done (slideOutVersion) AND the new
+            // note's editingPath has changed from the one we left. navigateReader now updates
+            // editingPath synchronously (using preview content), so this fires correctly
+            // without any timeout fallback.
+            LaunchedEffect(state.editingPath, slideOutVersion) {
+                if (isTransitioning && slideOutVersion > 0 && state.editingPath != transitionStartPath) {
+                    isTransitioning = false
+                    offsetX.snapTo(0f)
+                    slideOutVersion = 0
+                    transitionStartPath = null
+                }
+            }
+
+            Box(
+                Modifier
+                    .weight(1f)
+                    .pointerInput(Unit) {
+                        var totalDrag = 0f
+                        detectHorizontalDragGestures(
+                            onDragEnd = {
+                                when {
+                                    totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> {
+                                        val s = viewModel.uiState.value
+                                        outgoingTitle = s.editingTitle.text
+                                        outgoingBody = s.editingBody.text
+                                        outgoingParentPath = s.editingParent
+                                        transitionStartPath = s.editingPath
+                                        slideTargetX = screenWidthPx
+                                        isTransitioning = true
+                                        viewModel.navigateReader(-1)
+                                        coroutineScope.launch {
+                                            offsetX.animateTo(screenWidthPx, tween(160))
+                                            slideOutVersion++
+                                        }
+                                    }
+                                    totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> {
+                                        val s = viewModel.uiState.value
+                                        outgoingTitle = s.editingTitle.text
+                                        outgoingBody = s.editingBody.text
+                                        outgoingParentPath = s.editingParent
+                                        transitionStartPath = s.editingPath
+                                        slideTargetX = -screenWidthPx
+                                        isTransitioning = true
+                                        viewModel.navigateReader(1)
+                                        coroutineScope.launch {
+                                            offsetX.animateTo(-screenWidthPx, tween(160))
+                                            slideOutVersion++
+                                        }
+                                    }
+                                    else -> coroutineScope.launch {
+                                        offsetX.animateTo(0f, spring(stiffness = 500f))
+                                    }
+                                }
+                                totalDrag = 0f
+                            },
+                            onDragCancel = {
+                                totalDrag = 0f
+                                coroutineScope.launch { offsetX.animateTo(0f, spring(stiffness = 500f)) }
+                            },
+                            onHorizontalDrag = { _, dragAmount ->
+                                if (!isTransitioning) {
+                                    totalDrag += dragAmount
+                                    coroutineScope.launch { offsetX.snapTo(offsetX.value + dragAmount) }
+                                }
+                            },
+                        )
+                    }
+            ) {
+                // Outgoing note: captured snapshot sliding away (only during transition)
+                if (isTransitioning) {
+                    RenderView(
+                        title = outgoingTitle,
+                        body = outgoingBody,
+                        noteParentPath = outgoingParentPath,
+                        modifier = Modifier.fillMaxSize()
+                            .offset { IntOffset(offsetX.value.roundToInt(), 0) },
+                    )
+                }
+                // Incoming / current note: slides in from the opposite side during transition,
+                // or simply sits at offsetX during normal dragging
+                RenderView(
+                    title = state.editingTitle.text,
+                    body = state.editingBody.text,
+                    noteParentPath = state.editingParent,
+                    modifier = Modifier.fillMaxSize().offset {
+                        val x = if (isTransitioning) offsetX.value - slideTargetX else offsetX.value
+                        IntOffset(x.roundToInt(), 0)
+                    },
+                    onWikiLink = { viewModel.openWikiLink(it) },
+                    onHashtag = { viewModel.setReaderContext(it) },
+                )
+            }
         } else {
             TitleField(value = state.editingTitle, onChange = { viewModel.onTitleChange(it) })
             Spacer(Modifier.height(4.dp))
@@ -97,7 +239,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             val currentInNote = remember(state.editingBody.text) {
-                Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
+                AppViewModel.HASHTAG_REGEX
                     .findAll(state.editingBody.text)
                     .map { it.groupValues[1].lowercase() }
                     .toSet()
@@ -118,6 +260,9 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                 onUndo = { viewModel.undo() },
                 onRedo = { viewModel.redo() },
                 onHashtag = { viewModel.openHashtagPicker() },
+                onInsertImage = {
+                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
             )
         }
     }
@@ -128,33 +273,122 @@ private fun EditorTopBar(
     onBack: () -> Unit,
     mode: EditorMode,
     onToggleMode: () -> Unit,
-    onShare: () -> Unit,
+    readerContext: String?,
+    onClearContext: () -> Unit,
+    pageNum: Int,
+    pageTotal: Int,
     savingHint: String?,
+    rating: com.marsglorious.blacknote.data.NoteRating? = null,
+    onSetRating: (com.marsglorious.blacknote.data.NoteRating?) -> Unit = {},
 ) {
-    Row(
+    val ratingCycle = com.marsglorious.blacknote.data.NoteRating.entries
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
+            .background(if (mode == EditorMode.RENDER) MdColors.ReaderSurface else MdColors.Surface)
             .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        contentAlignment = Alignment.CenterStart,
     ) {
+        // Left: back button
         IconButton(onClick = onBack) {
             Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", tint = MdColors.OnSurface)
         }
-        Spacer(Modifier.weight(1f))
-        if (savingHint != null) {
-            Text(savingHint, fontSize = 12.sp, color = MdColors.OnSurfaceDim)
-            Spacer(Modifier.width(8.dp))
+        // Center: page numbers + hashtag chip (render mode with active context only)
+        if (mode == EditorMode.RENDER && readerContext != null) {
+            val chipColor = MdColors.hashtagColor(readerContext)
+            val chipShape = RoundedCornerShape(8.dp)
+            Row(
+                modifier = Modifier.align(Alignment.Center),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Page position: "3 / 12" in two colors to the left of the chip
+                if (pageTotal > 0) {
+                    Text(
+                        "$pageNum",
+                        fontSize = 13.sp,
+                        color = chipColor,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        " / ",
+                        fontSize = 11.sp,
+                        color = MdColors.OnSurfaceFaint,
+                    )
+                    Text(
+                        "$pageTotal",
+                        fontSize = 13.sp,
+                        color = MdColors.OnSurfaceDim,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                // Chip
+                Box(
+                    Modifier
+                        .clip(chipShape)
+                        .background(Brush.verticalGradient(listOf(chipColor.copy(alpha = 0.55f), chipColor.copy(alpha = 0.30f))))
+                        .border(1.dp, chipColor.copy(alpha = 0.60f), chipShape)
+                        .clickable(onClick = onClearContext)
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                ) {
+                    Text("#$readerContext", fontSize = 13.sp, color = chipColor, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
-        IconButton(onClick = onShare) {
-            Icon(Icons.Outlined.Share, contentDescription = "Share note", tint = MdColors.OnSurface)
-        }
-        IconButton(onClick = onToggleMode) {
-            Icon(
-                if (mode == EditorMode.EDIT) Icons.Outlined.MenuBook else Icons.Outlined.Edit,
-                contentDescription = if (mode == EditorMode.EDIT) "Preview" else "Edit",
-                tint = MdColors.OnSurface,
-            )
+        // Right: saving hint + rating dot + mode toggle
+        Row(
+            modifier = Modifier.align(Alignment.CenterEnd),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (savingHint != null) {
+                Text(savingHint, fontSize = 12.sp, color = MdColors.OnSurfaceDim)
+                Spacer(Modifier.width(8.dp))
+            }
+            // Tappable rating chip — cycles null→JUNK→LOW→MEDIUM→GOOD→null
+            val ratingColor = MdColors.ratingColor(rating)
+            val chipShape = RoundedCornerShape(7.dp)
+            Box(
+                modifier = Modifier
+                    .clip(chipShape)
+                    .background(
+                        if (rating != null)
+                            Brush.verticalGradient(
+                                listOf(ratingColor.copy(alpha = 0.52f), ratingColor.copy(alpha = 0.28f))
+                            )
+                        else
+                            Brush.verticalGradient(
+                                listOf(MdColors.OnSurfaceFaint.copy(alpha = 0.12f), MdColors.OnSurfaceFaint.copy(alpha = 0.06f))
+                            )
+                    )
+                    .border(
+                        1.dp,
+                        if (rating != null) ratingColor.copy(alpha = 0.55f) else MdColors.OnSurfaceFaint.copy(alpha = 0.25f),
+                        chipShape
+                    )
+                    .clickable {
+                        val nextRating = if (rating == null) ratingCycle.first()
+                        else ratingCycle.getOrNull(ratingCycle.indexOf(rating) + 1)
+                        onSetRating(nextRating)
+                    }
+                    .padding(horizontal = 7.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "#${rating?.key ?: "rate"}",
+                    fontSize = 11.sp,
+                    color = if (rating != null) ratingColor else MdColors.OnSurfaceFaint,
+                    fontWeight = if (rating != null) FontWeight.SemiBold else FontWeight.Normal,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            IconButton(onClick = onToggleMode) {
+                Icon(
+                    if (mode == EditorMode.EDIT) Icons.Outlined.MenuBook else Icons.Outlined.Edit,
+                    contentDescription = if (mode == EditorMode.EDIT) "Preview" else "Edit",
+                    tint = MdColors.OnSurface,
+                )
+            }
         }
     }
 }
@@ -341,9 +575,9 @@ private fun HashtagPickerPanel(
                     val chipScroll = rememberScrollState()
                     Box(Modifier.fillMaxWidth().heightIn(max = halfScreen)) {
                         FlowRow(
-                            modifier = Modifier.fillMaxWidth().verticalScroll(chipScroll).padding(10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth().verticalScroll(chipScroll).padding(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             // Glowing (in-note) chips come first so they're always visible at the top
                             for (s in suggestions.filter { it.tag.lowercase() in currentInNote }) {
@@ -369,26 +603,26 @@ private fun HashtagChip(
 ) {
     val color = MdColors.hashtagColor(s.tag)
     val shape = RoundedCornerShape(10.dp)
-    val bgTop = if (isActive) color.copy(alpha = 0.92f) else color.copy(alpha = 0.50f)
-    val bgBot = if (isActive) color.copy(alpha = 0.70f) else color.copy(alpha = 0.26f)
-    val borderColor = if (isActive) color else color.copy(alpha = 0.50f)
-    val borderWidth = if (isActive) 1.5.dp else 1.dp
-    val textColor = if (isActive) MdColors.Background else color
-    val subColor = if (isActive) MdColors.Background.copy(alpha = 0.75f) else color.copy(alpha = 0.80f)
+    val bgTop = if (isActive) color else color.copy(alpha = 0.22f)
+    val bgBot = if (isActive) color.copy(alpha = 0.80f) else color.copy(alpha = 0.12f)
+    val borderColor = if (isActive) color else color.copy(alpha = 0.35f)
+    val borderWidth = if (isActive) 2.dp else 1.dp
+    val textColor = if (isActive) MdColors.Background else color.copy(alpha = 0.70f)
+    val subColor = if (isActive) MdColors.Background.copy(alpha = 0.80f) else color.copy(alpha = 0.50f)
     Box(
         Modifier
             .clip(shape)
             .background(Brush.verticalGradient(listOf(bgTop, bgBot)))
             .border(borderWidth, borderColor, shape)
             .clickable { onTap(s.tag) }
-            .padding(horizontal = 11.dp, vertical = 8.dp),
+            .padding(horizontal = 6.dp, vertical = 3.dp),
     ) {
         Column {
-            Text("#${s.tag}", color = textColor, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text("#${s.tag}", color = textColor, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Text(
                 "${s.noteCount} ${if (s.noteCount == 1) "note" else "notes"}  ·  ★${s.score}",
                 color = subColor,
-                fontSize = 10.sp,
+                fontSize = 9.sp,
             )
             if (showScoreDetails) {
                 Spacer(Modifier.height(4.dp))
