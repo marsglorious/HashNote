@@ -14,8 +14,11 @@ import com.marsglorious.blacknote.data.MarkdownFormat
 import com.marsglorious.blacknote.data.Note
 import com.marsglorious.blacknote.data.NoteRepository
 import com.marsglorious.blacknote.data.TreeSnapshot
+import com.marsglorious.blacknote.data.extractMeta
 import com.marsglorious.blacknote.data.stableDisplayDesc
 import com.marsglorious.blacknote.data.FormatKind
+import com.marsglorious.blacknote.data.NoteRating
+import com.marsglorious.blacknote.data.applyRatingToBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -62,6 +65,38 @@ enum class SortMode(val label: String) {
     TITLE_ASC("Title A–Z"),
 }
 
+/**
+ * Whether a note needs its file content read during the enrich pass.
+ * Notes need enrichment when their preview or createdMillis hasn't been populated yet.
+ * The `createdMillis == 0L` check catches notes that have a cached preview from an older
+ * app version that predates creation-date tracking — without it those notes are never
+ * re-enriched and permanently show the wrong date.
+ */
+internal fun noteNeedsEnrichment(note: Note): Boolean =
+    note.preview.isEmpty() || note.createdMillis == 0L
+
+/**
+ * Merge one fresh-walk note with its cached counterpart.
+ * The walk only provides path/title/mtime; everything else must be restored from cache.
+ * A positive cached [Note.createdMillis] always wins over the walk's zero — it carries
+ * either the frontmatter date or the file birth time read during a previous enrich pass.
+ */
+internal fun mergeWalkNote(fresh: Note, cached: Note?): Note {
+    if (cached == null) return fresh
+    return fresh.copy(
+        // Prefer the SQLite-derived title (from extractMeta on actual content) over the
+        // walk's filename-based title. The walk never reads file bodies, so its title is
+        // always just the filename without extension — less accurate than the content title.
+        // If the file was renamed the cached note doesn't exist (different path), so this
+        // fallback to fresh.title is safe for rename scenarios.
+        title = cached.title.ifEmpty { fresh.title },
+        preview = if (fresh.preview.isEmpty() && cached.preview.isNotEmpty()) cached.preview else fresh.preview,
+        tags = if (fresh.tags.isEmpty() && cached.tags.isNotEmpty()) cached.tags else fresh.tags,
+        label = fresh.label ?: cached.label,
+        createdMillis = if (cached.createdMillis > 0L) cached.createdMillis else fresh.createdMillis,
+    )
+}
+
 /** Pinned-first, then the selected sort. Shared by the list screen's row builder. */
 fun noteComparator(sortMode: SortMode, pinned: Set<String>): Comparator<Note> {
     // path is unique and stable across restarts — use it as a final tiebreaker so that
@@ -69,8 +104,8 @@ fun noteComparator(sortMode: SortMode, pinned: Set<String>): Comparator<Note> {
     // appear in the same order regardless of the SAF walk's non-deterministic enumeration.
     val pathTie = compareBy<Note> { it.path }
     val base: Comparator<Note> = when (sortMode) {
-        SortMode.DATE_DESC     -> compareByDescending<Note> { it.modifiedMillis }.then(pathTie)
-        SortMode.DATE_ASC      -> compareBy<Note>           { it.modifiedMillis }.then(pathTie)
+        SortMode.DATE_DESC     -> compareByDescending<Note> { it.displayMillis }.then(pathTie)
+        SortMode.DATE_ASC      -> compareBy<Note>           { it.displayMillis }.then(pathTie)
         SortMode.MODIFIED_DESC -> compareByDescending<Note> { it.modifiedMillis }.then(pathTie)
         SortMode.TITLE_ASC     -> compareBy<Note>           { it.title.lowercase() }.then(pathTie)
     }
@@ -104,6 +139,7 @@ data class UiState(
     val trashNotes: List<Note> = emptyList(),
     val trashViewerNote: Note? = null,
     val trashViewerBody: String? = null,
+    val selectedPaths: Set<String> = emptySet(),
     val editingPath: String? = null,
     val editingParent: String = "",
     val editingTitle: TextFieldValue = TextFieldValue(""),
@@ -139,11 +175,16 @@ data class UiState(
     val hashtagSuggestions: List<HashtagSuggestion> = emptyList(),
     /** When true, each suggestion chip shows the per-component score breakdown. */
     val showHashtagScoreDetails: Boolean = false,
+    /** Tag name (no #) the user pinned as navigation context in render mode; null = folder-based nav. */
+    val readerContext: String? = null,
+    /** Paths of notes visited via wiki-link clicks, oldest first; back pops this stack. */
+    val wikiLinkBackStack: List<String> = emptyList(),
 )
 
 sealed class FolderPickerTask {
     data class Move(val noteUri: String, val noteParent: String) : FolderPickerTask()
     data class Copy(val noteUri: String) : FolderPickerTask()
+    data class MoveMany(val paths: List<String>) : FolderPickerTask()
 }
 
 class AppViewModel(private val app: App, private val repo: NoteRepository) : ViewModel() {
@@ -190,6 +231,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     }
 
     fun bootstrap(@Suppress("UNUSED_PARAMETER") ctx: Context) {
+        com.marsglorious.blacknote.OrderDebugLogger.startRun(app)
         viewModelScope.launch {
             loadPersistedUiPrefs()
             val folderPath = repo.fs.getFolderPath()
@@ -291,10 +333,15 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val cached = repo.cachedNotes().filter { !it.path.startsWith("content://") }
         if (cached.isNotEmpty()) {
             val folders = com.marsglorious.blacknote.data.foldersFromNotes(cached, folderPath)
-            _ui.update { s -> s.copy(
-                tree = TreeSnapshot(notes = cached, folders = folders),
-                visibleNotes = orderedVisible(cached, s, folders),
-            ) }
+            _ui.update { s ->
+                val ordered = orderedVisible(cached, s, folders)
+                com.marsglorious.blacknote.OrderDebugLogger.snapshotCache(ordered, s.sortMode, s.pinned)
+                com.marsglorious.blacknote.OrderDebugLogger.snapshotCacheBetweenSession(ordered, app)
+                s.copy(
+                    tree = TreeSnapshot(notes = cached, folders = folders),
+                    visibleNotes = ordered,
+                )
+            }
         }
         refreshTree()
     }
@@ -376,9 +423,11 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 val snap = repo.refreshTree()
                 _ui.update { s ->
                     val merged = mergeSnapshot(s.tree, snap)
+                    val ordered = orderedVisible(merged.notes, s, merged.folders)
+                    com.marsglorious.blacknote.OrderDebugLogger.snapshotRefresh(ordered, s.sortMode, s.pinned)
                     s.copy(
                         tree = merged,
-                        visibleNotes = orderedVisible(merged.notes, s, merged.folders),
+                        visibleNotes = ordered,
                         isRefreshing = false,
                         initialLoadComplete = true,
                     )
@@ -404,8 +453,17 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     private fun scheduleEnrich() {
         enrichJob?.cancel()
         enrichJob = viewModelScope.launch {
-            val toEnrich = _ui.value.tree.notes.filter { it.preview.isEmpty() }
-            if (toEnrich.isEmpty()) return@launch
+            // Also re-enrich notes whose createdMillis is 0 — this catches notes that have a
+            // cached preview (so were enriched before) but whose FTS entry predates the
+            // creation-date feature and never stored a createdMillis value.
+            val toEnrich = _ui.value.tree.notes.filter { noteNeedsEnrichment(it) }
+            if (toEnrich.isEmpty()) {
+                // Nothing to enrich — snapshot the current order as the final state.
+                val s = _ui.value
+                com.marsglorious.blacknote.OrderDebugLogger.snapshotEnrichDone(
+                    s.visibleNotes, s.sortMode, s.pinned, app)
+                return@launch
+            }
             val batchSize = 25
             val enrichedByPath = HashMap<String, Note>(batchSize * 2)
             for ((i, note) in toEnrich.withIndex()) {
@@ -417,13 +475,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                     enrichedByPath.clear()
                     _ui.update { s ->
                         val newNotes = s.tree.notes.map { n ->
-                            val e = snapshot[n.path] ?: return@map n
-                            // Preserve createdMillis and modifiedMillis from the current
-                            // in-memory note. enrichOne updates the FTS with the real
-                            // frontmatter values (for next startup), but changing them
-                            // here would reorder the list mid-session. The walk already
-                            // had the correct values from refreshTree's FTS pre-population.
-                            e.copy(createdMillis = n.createdMillis, modifiedMillis = n.modifiedMillis)
+                            snapshot[n.path] ?: return@map n
                         }
                         s.copy(
                             tree = s.tree.copy(notes = newNotes),
@@ -432,6 +484,10 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                     }
                 }
             }
+            // All enrichment batches done — record final order.
+            val s = _ui.value
+            com.marsglorious.blacknote.OrderDebugLogger.snapshotEnrichDone(
+                s.visibleNotes, s.sortMode, s.pinned, app)
         }
     }
 
@@ -453,7 +509,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 } else {
                     "$trimmed\n\n$suffix "
                 }
-                repo.write(note.path, note.parent, newBody)
+                repo.write(note.path, note.parent, newBody, note.createdMillis)
                 patched.add(note)
             }
             if (patched.isEmpty()) return@launch
@@ -466,9 +522,11 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             }
             _ui.update { s ->
                 val newNotes = s.tree.notes.map { n -> enriched[n.path] ?: n }
+                val ordered = orderedVisible(newNotes, s, s.tree.folders)
+                com.marsglorious.blacknote.OrderDebugLogger.snapshotScanDone(ordered, s.sortMode, s.pinned, app)
                 s.copy(
                     tree = s.tree.copy(notes = newNotes),
-                    visibleNotes = orderedVisible(newNotes, s, s.tree.folders),
+                    visibleNotes = ordered,
                 )
             }
         }
@@ -494,18 +552,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         synchronized(pendingRemovals) {
             pendingRemovals.removeAll { it !in freshAllPaths && existingByPath[it] == null }
         }
-        val enrichedFresh = freshNotes.map { f ->
-            val cached = existingByPath[f.path]
-            // Restore preview/tags/label that the fast walk didn't read.
-            // Sort keys (modifiedMillis, path) come from the SAF walk and are not touched.
-            if (cached != null && f.preview.isEmpty() && cached.preview.isNotEmpty()) {
-                f.copy(
-                    preview = cached.preview,
-                    tags = if (f.tags.isEmpty()) cached.tags else f.tags,
-                    label = f.label ?: cached.label,
-                )
-            } else f
-        }
+        val enrichedFresh = freshNotes.map { f -> mergeWalkNote(f, existingByPath[f.path]) }
         val freshNotePaths = freshNotes.mapTo(HashSet()) { it.path }
         val freshFolderPaths = freshFolders.mapTo(HashSet()) { it.path }
         val extraNotes = existing.notes
@@ -768,9 +815,24 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val hit = notes.firstOrNull { it.title.equals(t, ignoreCase = true) }
             ?: notes.firstOrNull { it.title.contains(t, ignoreCase = true) }
             ?: return
-        // Leaving the current note — persist it the same way back does.
+        val currentPath = _ui.value.editingPath
+        // Push before closeEditor wipes editingPath from state.
+        if (currentPath != null) {
+            _ui.update { it.copy(wikiLinkBackStack = it.wikiLinkBackStack + currentPath) }
+        }
         if (_ui.value.screen == Screen.EDITOR) closeEditor(navigate = false)
         openNote(hit)
+    }
+
+    fun navigateBack() {
+        val stack = _ui.value.wikiLinkBackStack
+        if (stack.isEmpty()) { closeEditor(); return }
+        val prevPath = stack.last()
+        val note = _ui.value.tree.notes.firstOrNull { it.path == prevPath }
+        _ui.update { it.copy(wikiLinkBackStack = stack.dropLast(1)) }
+        if (note == null) { closeEditor(); return }
+        if (_ui.value.screen == Screen.EDITOR) closeEditor(navigate = false)
+        openNote(note)
     }
 
     /** Refresh the tree and suspend until it actually completes (or fails). */
@@ -825,12 +887,79 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 editingPath = path, editingParent = parent,
                 editingTitle = titleTfv, editingBody = bodyTfv,
                 canUndo = false, canRedo = false,
+                readerContext = null,
             )
         }
     }
 
     fun toggleEditorMode() {
         _ui.update { it.copy(editorMode = if (it.editorMode == EditorMode.EDIT) EditorMode.RENDER else EditorMode.EDIT) }
+    }
+
+    fun setReaderContext(tag: String?) {
+        _ui.update { s ->
+            val lc = tag?.lowercase()
+            s.copy(readerContext = if (lc != null && lc == s.readerContext) null else lc)
+        }
+    }
+
+    fun hasAdjacentNote(delta: Int): Boolean {
+        val s = _ui.value
+        val currentPath = s.editingPath ?: return false
+        val context = s.readerContext
+        val comp = noteComparator(s.sortMode, s.pinned)
+        val pool: List<Note> = if (context != null)
+            s.tree.notes.filter { n -> n.matchesContext(context) }.sortedWith(comp)
+        else
+            s.tree.notes.filter { it.parent == s.editingParent }.sortedWith(comp)
+        val idx = pool.indexOfFirst { it.path == currentPath }
+        return idx >= 0 && pool.getOrNull(idx + delta) != null
+    }
+
+    fun navigateReader(delta: Int) {
+        val s = _ui.value
+        val currentPath = s.editingPath ?: return
+        val context = s.readerContext
+        val comp = noteComparator(s.sortMode, s.pinned)
+        val pool: List<Note> = if (context != null) {
+            s.tree.notes.filter { n -> n.matchesContext(context) }.sortedWith(comp)
+        } else {
+            s.tree.notes.filter { it.parent == s.editingParent }.sortedWith(comp)
+        }
+        val idx = pool.indexOfFirst { it.path == currentPath }
+        if (idx < 0) return
+        val target = pool.getOrNull(idx + delta) ?: return
+        if (target.path == currentPath) return
+
+        val rawTitle = com.marsglorious.blacknote.data.titleFromFileName(fileNameFor(target.path))
+        val titleLine = if (isDefaultUntitled(rawTitle)) "" else rawTitle
+        val titleTfv = TextFieldValue(titleLine, TextRange(titleLine.length))
+        // Show preview immediately so the slide animation has real content from frame 1.
+        // Full body replaces it in the background once the read finishes.
+        val previewTfv = TextFieldValue(target.preview, TextRange(0))
+        openedNoteTitle = titleLine
+        openedNoteBody = target.preview
+        history.reset(EditorSnapshot(titleTfv, previewTfv))
+        _ui.update {
+            it.copy(
+                editorMode = EditorMode.RENDER,
+                editingPath = target.path,
+                editingParent = target.parent,
+                editingTitle = titleTfv,
+                editingBody = previewTfv,
+                canUndo = false, canRedo = false,
+            )
+        }
+        viewModelScope.launch {
+            var body = repo.read(target.path)
+            if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
+            body ?: return@launch
+            if (_ui.value.editingPath != target.path) return@launch
+            val bodyTfv = TextFieldValue(body, TextRange(0))
+            openedNoteBody = body
+            history.reset(EditorSnapshot(titleTfv, bodyTfv))
+            _ui.update { it.copy(editingBody = bodyTfv) }
+        }
     }
 
     fun closeEditor(navigate: Boolean = true) {
@@ -849,6 +978,8 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 editingPath = null, editingParent = "",
                 editingTitle = TextFieldValue(""), editingBody = TextFieldValue(""),
                 canUndo = false, canRedo = false,
+                readerContext = null,
+                wikiLinkBackStack = if (navigate) emptyList() else it.wikiLinkBackStack,
             )
         }
         // Detect real edits up front. Opening a note and closing it unchanged must not write
@@ -876,8 +1007,9 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                     // through so it gets inserted into the list and can scroll into view.
                     return@launch
                 }
+                val existingCreated = _ui.value.tree.notes.firstOrNull { it.path == path }?.createdMillis ?: 0L
                 val wrote = if (bodyChanged) {
-                    runCatching { repo.write(path, parent, finalBodyText) }
+                    runCatching { repo.write(path, parent, finalBodyText, existingCreated) }
                         .onFailure { CrashReporter.report(app, "closeEditor.write.throw", it) }
                         .getOrDefault(false)
                 } else true
@@ -888,7 +1020,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 val renamedUri: String? = if (wrote && titleChanged && titleText.isNotBlank()) {
                     // Blank title → leave the file name as-is (default "Untitled" notes open
                     // with an empty field; closing without typing must not rename the file).
-                    runCatching { repo.renameToMatchTitle(path, parent, titleText) }
+                    runCatching { repo.renameToMatchTitle(path, parent, titleText, existingCreated) }
                         .onFailure { CrashReporter.report(app, "closeEditor.rename.throw", it) }
                         .getOrNull()
                 } else null
@@ -1047,12 +1179,30 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         viewModelScope.launch {
             _ui.update { it.copy(isSaving = true) }
             // Body verbatim — title is the file name and renames separately on close.
-            val ok = runCatching { repo.write(path, s.editingParent, s.editingBody.text) }.getOrDefault(false)
+            val existingCreated = s.tree.notes.firstOrNull { it.path == path }?.createdMillis ?: 0L
+            val bodyText = s.editingBody.text
+            val ok = runCatching { repo.write(path, s.editingParent, bodyText, existingCreated) }.getOrDefault(false)
             if (!ok) {
                 CrashReporter.report(app, "saveNow",
                     IllegalStateException("autosave write failed for $path"))
+                _ui.update { it.copy(isSaving = false, lastSavedAt = System.currentTimeMillis()) }
+                return@launch
             }
-            _ui.update { it.copy(isSaving = false, lastSavedAt = System.currentTimeMillis()) }
+            // Patch the note's tags and preview in the in-memory tree immediately so the
+            // listing reflects removed/added hashtags without waiting for a full refreshTree.
+            val meta = extractMeta(path, s.editingParent, File(path).name, bodyText, System.currentTimeMillis())
+            _ui.update { state ->
+                val updatedNotes = state.tree.notes.map { n ->
+                    if (n.path == path) n.copy(tags = meta.tags, preview = meta.preview) else n
+                }
+                val updatedTree = state.tree.copy(notes = updatedNotes)
+                state.copy(
+                    isSaving = false,
+                    lastSavedAt = System.currentTimeMillis(),
+                    tree = updatedTree,
+                    visibleNotes = orderedVisible(updatedTree.notes, state, updatedTree.folders),
+                )
+            }
         }
     }
 
@@ -1072,6 +1222,47 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         _shareEvents.tryEmit(s.editingTitle.text to s.editingBody.text)
     }
 
+    /**
+     * Set rating on a note from the list dropdown. Writes the hashtag to the note body and
+     * updates the in-memory tags optimistically so the chip appears immediately.
+     * Also updates editingBody if this note is currently open in the editor.
+     */
+    fun setRating(path: String, rating: NoteRating?) {
+        val note = _ui.value.tree.notes.firstOrNull { it.path == path } ?: return
+        val ratingKeys = NoteRating.entries.map { it.key }.toSet()
+        // Optimistic: update tags so the chip shows immediately
+        val newTags = note.tags.filter { it !in ratingKeys }.let {
+            if (rating != null) it + rating.key else it
+        }
+        _ui.update { state ->
+            val updatedNotes = state.tree.notes.map { n ->
+                if (n.path == path) n.copy(tags = newTags) else n
+            }
+            val updatedTree = state.tree.copy(notes = updatedNotes)
+            // If this note is open in the editor, patch the body text too
+            val editingBody = if (state.editingPath == path)
+                state.editingBody.copy(text = applyRatingToBody(state.editingBody.text, rating))
+            else state.editingBody
+            state.copy(
+                tree = updatedTree,
+                visibleNotes = orderedVisible(updatedNotes, state, updatedTree.folders),
+                editingBody = editingBody,
+            )
+        }
+        viewModelScope.launch {
+            repo.setRating(path, note.parent, rating, note.createdMillis)
+        }
+    }
+
+    /** Set rating from inside the editor — modifies the body text directly. */
+    fun setRatingInEditor(rating: NoteRating?) {
+        _ui.update { s ->
+            val newText = applyRatingToBody(s.editingBody.text, rating)
+            s.copy(editingBody = s.editingBody.copy(text = newText, selection = TextRange(newText.length)))
+        }
+        scheduleSave()
+    }
+
     fun openNoteMenu(path: String) { _ui.update { it.copy(noteMenuFor = path) } }
     fun closeNoteMenu() { _ui.update { it.copy(noteMenuFor = null) } }
     fun openFolderMenu(path: String) { _ui.update { it.copy(folderMenuFor = path) } }
@@ -1083,31 +1274,57 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     fun startCopy(noteUri: String) {
         _ui.update { it.copy(noteMenuFor = null, folderPickerFor = FolderPickerTask.Copy(noteUri)) }
     }
+    fun startMoveSelection() {
+        val paths = _ui.value.selectedPaths.toList()
+        if (paths.isEmpty()) return
+        _ui.update { it.copy(folderPickerFor = FolderPickerTask.MoveMany(paths)) }
+    }
     fun cancelFolderPicker() { _ui.update { it.copy(folderPickerFor = null) } }
 
     fun completeFolderPicker(targetFolderUri: String) {
         val task = _ui.value.folderPickerFor ?: return
-        // Optimistically drop the source note from the list immediately for Move tasks,
-        // and remember the URI as a pending removal so a stale SAF walk doesn't put it
-        // back in the source folder. Copy tasks keep the source in place.
-        if (task is FolderPickerTask.Move) {
-            pendingRemovals.add(task.noteUri)
-            _ui.update { s ->
-                val rest = s.tree.notes.filter { it.path != task.noteUri }
-                s.copy(
-                    tree = s.tree.copy(notes = rest),
-                    visibleNotes = orderedVisible(rest, s, s.tree.folders),
-                )
+        // Capture parent paths before the optimistic removal erases them from the tree.
+        val manyParents: Map<String, String> = if (task is FolderPickerTask.MoveMany) {
+            _ui.value.tree.notes.filter { it.path in task.paths }.associate { it.path to it.parent }
+        } else emptyMap()
+        // Optimistically drop source notes from the list immediately for Move tasks.
+        when (task) {
+            is FolderPickerTask.Move -> {
+                pendingRemovals.add(task.noteUri)
+                _ui.update { s ->
+                    val rest = s.tree.notes.filter { it.path != task.noteUri }
+                    s.copy(tree = s.tree.copy(notes = rest), visibleNotes = orderedVisible(rest, s, s.tree.folders))
+                }
             }
+            is FolderPickerTask.MoveMany -> {
+                task.paths.forEach { pendingRemovals.add(it) }
+                _ui.update { s ->
+                    val rest = s.tree.notes.filter { it.path !in task.paths }
+                    s.copy(
+                        tree = s.tree.copy(notes = rest),
+                        visibleNotes = orderedVisible(rest, s, s.tree.folders),
+                        selectedPaths = emptySet(),
+                    )
+                }
+            }
+            else -> Unit
         }
         viewModelScope.launch {
             val ok = when (task) {
                 is FolderPickerTask.Move -> repo.moveTo(task.noteUri, task.noteParent, targetFolderUri)
                 is FolderPickerTask.Copy -> repo.copyTo(task.noteUri, targetFolderUri)
+                is FolderPickerTask.MoveMany -> {
+                    var allOk = true
+                    for (path in task.paths) {
+                        val parent = manyParents[path] ?: continue
+                        if (!repo.moveTo(path, parent, targetFolderUri)) allOk = false
+                    }
+                    allOk
+                }
             }
             if (!ok) {
-                // Move/copy failed — undo the optimistic removal so the note returns.
                 if (task is FolderPickerTask.Move) pendingRemovals.remove(task.noteUri)
+                if (task is FolderPickerTask.MoveMany) task.paths.forEach { pendingRemovals.remove(it) }
                 CrashReporter.report(app, "completeFolderPicker",
                     IllegalStateException("$task to $targetFolderUri returned false"))
             }
@@ -1163,6 +1380,41 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     fun closeTrashViewer() {
         _ui.update { it.copy(trashViewerNote = null, trashViewerBody = null) }
+    }
+
+    fun toggleNoteSelection(path: String) {
+        _ui.update { s ->
+            val sel = s.selectedPaths
+            s.copy(selectedPaths = if (path in sel) sel - path else sel + path)
+        }
+    }
+
+    fun clearSelection() {
+        _ui.update { it.copy(selectedPaths = emptySet()) }
+    }
+
+    fun deleteSelectionToTrash() {
+        val selected = _ui.value.selectedPaths.toList()
+        if (selected.isEmpty()) return
+        selected.forEach { pendingRemovals.add(it) }
+        _ui.update { s ->
+            val filteredNotes = s.tree.notes.filter { it.path !in selected }
+            s.copy(
+                selectedPaths = emptySet(),
+                tree = s.tree.copy(notes = filteredNotes),
+                visibleNotes = s.visibleNotes.filter { it.path !in selected },
+            )
+        }
+        viewModelScope.launch {
+            for (path in selected) {
+                val note = _ui.value.tree.notes.firstOrNull { it.path == path }
+                    ?: repo.cachedNotes().firstOrNull { it.path == path }
+                    ?: continue
+                repo.moveToTrash(path, note.parent)
+            }
+            refreshTree()
+            _ui.update { it.copy(trashNotes = repo.refreshTrash()) }
+        }
     }
 
     fun restoreFromTrash(noteUri: String) {
@@ -1390,6 +1642,22 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             hashtagSuggestions = newSuggestions,
         ) }
         scheduleSave()
+    }
+
+    fun insertImage(uri: android.net.Uri) {
+        val parent = _ui.value.editingParent.takeIf { it.isNotEmpty() } ?: return
+        viewModelScope.launch {
+            val filename = repo.copyImageToAttachments(uri, parent) ?: return@launch
+            val cur = _ui.value.editingBody
+            val cursor = cur.selection.start.coerceIn(0, cur.text.length)
+            val snippet = "\n![](attachments/$filename)\n"
+            val newText = cur.text.substring(0, cursor) + snippet + cur.text.substring(cursor)
+            val newCursor = cursor + snippet.length
+            val next = TextFieldValue(newText, TextRange(newCursor))
+            history.record(EditorSnapshot(_ui.value.editingTitle, next))
+            _ui.update { it.copy(editingBody = next, canUndo = history.canUndo, canRedo = history.canRedo) }
+            scheduleSave()
+        }
     }
 
     /**

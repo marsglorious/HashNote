@@ -53,7 +53,7 @@ open class NoteRepository(
         val trash = findTrashFolder(root) ?: return@withContext emptyList()
         val notes = mutableListOf<Note>()
         for (doc in trash.listFiles() ?: emptyArray()) {
-            if (!doc.isFile || !doc.name.endsWith(".md", true)) continue
+            if (!doc.isFile || !isNoteFile(doc.name)) continue
             val fileName = doc.name
             val mtime = doc.lastModified()
             notes += Note(
@@ -62,7 +62,7 @@ open class NoteRepository(
                 title = titleFromFileName(fileName),
                 preview = "",
                 modifiedMillis = mtime,
-                createdMillis = mtime,
+                createdMillis = 0L,
                 tags = emptyList(),
                 label = null,
             )
@@ -93,7 +93,7 @@ open class NoteRepository(
                     depth = depth,
                 )
                 walk(doc, rootPath, notes, folders, alivePaths, depth + 1)
-            } else if (doc.isFile && doc.name.endsWith(".md", true)) {
+            } else if (doc.isFile && isNoteFile(doc.name)) {
                 val fileName = doc.name
                 val titleFromName = titleFromFileName(fileName)
                 val path = doc.absolutePath
@@ -101,7 +101,7 @@ open class NoteRepository(
                 val mtime = doc.lastModified()
                 notes += Note(
                     path = path, parent = parent, title = titleFromName,
-                    preview = "", modifiedMillis = mtime, createdMillis = mtime,
+                    preview = "", modifiedMillis = mtime, createdMillis = 0L,
                     tags = emptyList(), label = null,
                 )
                 alivePaths += path
@@ -136,15 +136,16 @@ open class NoteRepository(
         val meta = runCatching {
             extractMeta(note.path, note.parent, fileName, text, note.modifiedMillis)
         }.getOrNull() ?: return@withContext null
+        val effectiveCreated = resolveCreatedMillis(meta.createdMillis, note.createdMillis, note.path)
         val idx = index
         if (idx != null) {
             runCatching {
                 idx.upsert(meta.path, meta.parent, note.title, text, meta.label, meta.tags,
-                           meta.modifiedMillis, meta.createdMillis)
+                           meta.modifiedMillis, effectiveCreated)
             }
         }
         val cleanPreview = stripFrontmatter(meta.preview)
-        Note.fromMeta(meta).copy(title = note.title, preview = cleanPreview)
+        Note.fromMeta(meta).copy(title = note.title, preview = cleanPreview, createdMillis = effectiveCreated)
     }
 
     private fun stripFrontmatter(s: String): String {
@@ -158,8 +159,16 @@ open class NoteRepository(
 
     /**
      * Write [text] to [path]. Returns true on success.
+     * [existingCreatedMillis] preserves the note's creation date across edits — callers
+     * should pass the in-memory note's createdMillis so it is never reset to 0 by the
+     * FTS upsert when the file has no frontmatter `created` field.
      */
-    open suspend fun write(path: String, parent: String, text: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun write(
+        path: String,
+        parent: String,
+        text: String,
+        existingCreatedMillis: Long = 0L,
+    ): Boolean = withContext(Dispatchers.IO) {
         val ok = fs.writeText(path, text)
         if (!ok) return@withContext false
         val idx = index
@@ -167,12 +176,24 @@ open class NoteRepository(
             runCatching {
                 val fileName = File(path).name
                 val meta = extractMeta(path, parent, fileName, text, System.currentTimeMillis())
+                val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, path)
                 idx.upsert(meta.path, meta.parent, meta.title, text, meta.label, meta.tags,
-                           meta.modifiedMillis, meta.createdMillis)
+                           meta.modifiedMillis, effectiveCreated)
             }
         }
         true
     }
+
+    open suspend fun copyImageToAttachments(uri: android.net.Uri, noteParentPath: String): String? =
+        withContext(Dispatchers.IO) { fs.copyUriToAttachments(uri, noteParentPath) }
+
+    open suspend fun setRating(path: String, parent: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean =
+        withContext(Dispatchers.IO) {
+            val file = java.io.File(path)
+            val text = runCatching { file.readText() }.getOrNull() ?: return@withContext false
+            val updated = applyRatingToBody(text, rating)
+            write(path, parent, updated, existingCreatedMillis)
+        }
 
     open suspend fun create(parentFolder: String?): Pair<String, String>? = withContext(Dispatchers.IO) {
         val root = fs.getRootFile() ?: return@withContext null
@@ -276,18 +297,22 @@ open class NoteRepository(
     /**
      * Rename the note's file to match its title. Returns the (possibly new) path.
      */
-    open suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String): String = withContext(Dispatchers.IO) {
+    open suspend fun renameToMatchTitle(
+        currentUri: String, parent: String, desiredTitle: String,
+        existingCreatedMillis: Long = 0L,
+    ): String = withContext(Dispatchers.IO) {
         val current = File(currentUri)
         if (!current.exists()) return@withContext currentUri
         val currentName = current.name
+        val ext = if (currentName.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
         val base = sanitizeFileName(desiredTitle)
-        val desiredName = "$base.md"
+        val desiredName = "$base$ext"
         if (currentName.equals(desiredName, ignoreCase = true)) return@withContext currentUri
         val parentDir = current.parentFile ?: return@withContext currentUri
         var attempt = desiredName
         var i = 2
         while (File(parentDir, attempt).exists()) {
-            attempt = "$base ($i).md"; i++
+            attempt = "$base ($i)$ext"; i++
             if (i > 50) break
         }
         val renamed = fs.renameFile(current, attempt) ?: return@withContext currentUri
@@ -297,9 +322,10 @@ open class NoteRepository(
             runCatching { idx.delete(currentUri) }
             val text = fs.readText(newPath)
             val meta = extractMeta(newPath, parent, attempt, text, System.currentTimeMillis())
+            val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, newPath)
             runCatching {
                 idx.upsert(meta.path, meta.parent, meta.title, text, meta.label, meta.tags,
-                           meta.modifiedMillis, meta.createdMillis)
+                           meta.modifiedMillis, effectiveCreated)
             }
         }
         newPath
@@ -329,11 +355,46 @@ internal fun sanitizeFileName(name: String, fallback: String = "Untitled"): Stri
     return cleaned.ifBlank { fallback }
 }
 
-/** Strip ".md" (case-insensitive) and clean up — used by the list to derive the title. */
+internal fun isNoteFile(name: String) =
+    name.endsWith(".md", ignoreCase = true) || name.endsWith(".txt", ignoreCase = true)
+
+/**
+ * Pick the best creation timestamp for a note's FTS entry.
+ * Priority: frontmatter `created` > caller-supplied existing value > file birth time.
+ * Extracting this as a named function makes it directly testable — without it,
+ * a regression in write() or enrichOne() silently resets the displayed date to mtime.
+ */
+internal fun resolveCreatedMillis(metaCreated: Long, existingCreated: Long, filePath: String): Long = when {
+    metaCreated > 0L -> metaCreated
+    existingCreated > 0L -> existingCreated
+    else -> fileCreationMillis(java.io.File(filePath))
+}
+
+/**
+ * Read the file's birth time (creation time) via NIO BasicFileAttributes.
+ * Falls back to [lastModified] if birth time is unavailable or looks like ctime
+ * (ctime can be newer than mtime; birth time is always ≤ mtime).
+ */
+internal fun fileCreationMillis(file: java.io.File): Long {
+    return try {
+        val attrs = java.nio.file.Files.readAttributes(
+            file.toPath(), java.nio.file.attribute.BasicFileAttributes::class.java
+        )
+        val btime = attrs.creationTime().toMillis()
+        val mtime = file.lastModified()
+        if (btime in 1L..mtime) btime else mtime
+    } catch (_: Exception) {
+        file.lastModified()
+    }
+}
+
+/** Strip ".md" or ".txt" (case-insensitive) — used by the list to derive the title. */
 internal fun titleFromFileName(fileName: String): String {
-    val base = fileName.removeSuffix(".md").removeSuffix(".MD")
-        .removeSuffix(".Md").removeSuffix(".mD")
-        .trim()
+    val base = when {
+        fileName.endsWith(".md", ignoreCase = true) -> fileName.dropLast(3)
+        fileName.endsWith(".txt", ignoreCase = true) -> fileName.dropLast(4)
+        else -> fileName
+    }.trim()
     return base.ifBlank { "Untitled" }
 }
 
@@ -372,6 +433,28 @@ internal fun foldersFromNotes(notes: List<Note>, rootPath: String): List<FolderI
             depth = path.removePrefix("$root/").count { it == '/' },
         )
     }.sortedBy { it.path }
+}
+
+/**
+ * Apply or remove a rating hashtag in a note body.
+ * Removes all existing rating hashtags (standalone lines and inline tokens, case-insensitive),
+ * then appends the new rating at the bottom — or returns the cleaned body if rating is null.
+ */
+internal fun applyRatingToBody(text: String, rating: NoteRating?): String {
+    val ratingAlt = NoteRating.entries.joinToString("|") { it.key }
+    val standalonePattern = Regex("^#($ratingAlt)$", RegexOption.IGNORE_CASE)
+    val tokenPattern = Regex("""(?<![A-Za-z0-9_/-])#($ratingAlt)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
+    val lines = text.trimEnd().lines()
+        .filter { !it.trim().matches(standalonePattern) }
+    val cleaned = lines.joinToString("\n")
+        .replace(tokenPattern, "")
+        .lines().map { it.trimEnd() }.joinToString("\n")
+        .trimEnd()
+    return when {
+        rating == null -> cleaned
+        cleaned.isEmpty() -> "#${rating.key}"
+        else -> "$cleaned\n\n#${rating.key}"
+    }
 }
 
 data class FolderInfo(
