@@ -40,6 +40,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 
+// Matches a line consisting entirely of one or more hashtag tokens — these are
+// organisational metadata (ratings, topic tags) that shouldn't appear in reader mode.
+private val metadataLineRegex = Regex("""^\s*(#[a-zA-Z][a-zA-Z0-9_\-/]*\s*)+$""")
+
+private fun stripMetadataLines(body: String): String =
+    body.lines()
+        .filterNot { metadataLineRegex.matches(it) }
+        .joinToString("\n")
+        .trimEnd()
+
 @Composable
 fun RenderView(
     title: String,
@@ -49,10 +59,12 @@ fun RenderView(
     onWikiLink: ((String) -> Unit)? = null,
     onHashtag: ((String) -> Unit)? = null,
     scrollKey: Any? = null,
+    hideMetadata: Boolean = false,
 ) {
     val scroll = rememberScrollState()
     LaunchedEffect(scrollKey) { scroll.scrollTo(0) }
-    val blocks = remember(body, onWikiLink, onHashtag) { splitIntoBlocks(body) }
+    val displayBody = if (hideMetadata) remember(body) { stripMetadataLines(body) } else body
+    val blocks = remember(displayBody, onWikiLink, onHashtag) { splitIntoBlocks(displayBody) }
     SelectionContainer {
     Box(
         modifier

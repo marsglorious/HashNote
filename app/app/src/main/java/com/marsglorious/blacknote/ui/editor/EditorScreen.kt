@@ -234,6 +234,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                             title = state.editingTitle.text,
                             body = state.editingBody.text,
                             noteParentPath = state.editingParent,
+                            hideMetadata = true,
                             modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
                         )
                     } else {
@@ -241,6 +242,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                             title = adjacentTitle,
                             body = adjacentBody,
                             noteParentPath = adjacentParent,
+                            hideMetadata = true,
                             modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
                         )
                     }
@@ -252,6 +254,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                     body = state.editingBody.text,
                     noteParentPath = state.editingParent,
                     scrollKey = state.editingPath,
+                    hideMetadata = true,
                     modifier = Modifier.fillMaxSize().offset { IntOffset(offsetX.value.roundToInt(), 0) },
                     onWikiLink = { viewModel.openWikiLink(it) },
                     onHashtag = { viewModel.setReaderContext(it) },
