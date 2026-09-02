@@ -168,13 +168,15 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                 }
                                 totalDrag = 0f
                                 if (delta != 0) {
-                                    // Commit: animate both notes to final positions, then switch
                                     val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
                                     isCommitting = true
+                                    // Fire navigateReader immediately so the full body loads
+                                    // DURING the animation rather than after it. The adjacent
+                                    // pane reads live state in commit mode, so the content
+                                    // arrives without a secondary jump after the slide ends.
+                                    viewModel.navigateReader(delta)
                                     coroutineScope.launch {
-                                        offsetX.animateTo(targetX, tween(260, easing = FastOutSlowInEasing))
-                                        // Switch note content, then snap offsetX back to 0 atomically
-                                        viewModel.navigateReader(delta)
+                                        offsetX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing))
                                         offsetX.snapTo(0f)
                                         isCommitting = false
                                         dragDirection = 0
@@ -219,21 +221,32 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                         )
                     }
             ) {
-                // Adjacent note: already positioned at ±screenWidth from the current note,
-                // so it slides into view continuously as the finger moves — no flash, no jump.
+                // Adjacent pane: during drag shows the preloaded preview (fast, from Note pool).
+                // During commit, switches to live state so the full body loads into this pane
+                // as the animation plays — by the time the slide ends, full content is visible.
                 if (hasAdjacent && (dragDirection != 0 || isCommitting)) {
                     val adjX = when {
                         dragDirection < 0 -> offsetX.value - screenWidthPx  // prev enters from left
                         else              -> offsetX.value + screenWidthPx  // next enters from right
                     }
-                    RenderView(
-                        title = adjacentTitle,
-                        body = adjacentBody,
-                        noteParentPath = adjacentParent,
-                        modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
-                    )
+                    if (isCommitting) {
+                        RenderView(
+                            title = state.editingTitle.text,
+                            body = state.editingBody.text,
+                            noteParentPath = state.editingParent,
+                            modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
+                        )
+                    } else {
+                        RenderView(
+                            title = adjacentTitle,
+                            body = adjacentBody,
+                            noteParentPath = adjacentParent,
+                            modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
+                        )
+                    }
                 }
-                // Current note: tracks finger 1:1, slides off when committed
+                // Current note: tracks finger 1:1, slides off screen when committed.
+                // After snap the current pane (now at 0) holds the settled final content.
                 RenderView(
                     title = state.editingTitle.text,
                     body = state.editingBody.text,

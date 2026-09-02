@@ -51,7 +51,7 @@ fun RenderView(
     scrollKey: Any? = null,
 ) {
     val scroll = rememberScrollState()
-    LaunchedEffect(scrollKey) { scroll.animateScrollTo(0) }
+    LaunchedEffect(scrollKey) { scroll.scrollTo(0) }
     val blocks = remember(body, onWikiLink, onHashtag) { splitIntoBlocks(body) }
     SelectionContainer {
     Box(
