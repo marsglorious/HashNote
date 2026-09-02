@@ -5,7 +5,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -43,6 +45,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -86,10 +89,20 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
         ActivityResultContracts.PickVisualMedia()
     ) { uri -> if (uri != null) viewModel.insertImage(uri) }
     val isReader = state.editorMode == EditorMode.RENDER
+    val readerBgColor by animateColorAsState(
+        targetValue = when {
+            !isReader -> MdColors.Background
+            state.readerContext != null ->
+                lerp(MdColors.ReaderBackground, MdColors.hashtagColor(state.readerContext!!), 0.07f)
+            else -> MdColors.ReaderBackground
+        },
+        animationSpec = tween(400),
+        label = "reader_bg",
+    )
     Column(
         Modifier
             .fillMaxSize()
-            .background(if (isReader) MdColors.ReaderBackground else MdColors.Background)
+            .background(readerBgColor)
             .windowInsetsPadding(WindowInsets.systemBars)
             .imePadding(),
     ) {
@@ -169,7 +182,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                         isTransitioning = true
                                         viewModel.navigateReader(-1)
                                         coroutineScope.launch {
-                                            offsetX.animateTo(screenWidthPx, tween(160))
+                                            offsetX.animateTo(screenWidthPx, tween(250, easing = FastOutSlowInEasing))
                                             slideOutVersion++
                                         }
                                     }
@@ -183,19 +196,19 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                         isTransitioning = true
                                         viewModel.navigateReader(1)
                                         coroutineScope.launch {
-                                            offsetX.animateTo(-screenWidthPx, tween(160))
+                                            offsetX.animateTo(-screenWidthPx, tween(250, easing = FastOutSlowInEasing))
                                             slideOutVersion++
                                         }
                                     }
                                     else -> coroutineScope.launch {
-                                        offsetX.animateTo(0f, spring(stiffness = 500f))
+                                        offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
                                     }
                                 }
                                 totalDrag = 0f
                             },
                             onDragCancel = {
                                 totalDrag = 0f
-                                coroutineScope.launch { offsetX.animateTo(0f, spring(stiffness = 500f)) }
+                                coroutineScope.launch { offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f)) }
                             },
                             onHorizontalDrag = { _, dragAmount ->
                                 if (!isTransitioning) {
@@ -222,6 +235,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                     title = state.editingTitle.text,
                     body = state.editingBody.text,
                     noteParentPath = state.editingParent,
+                    scrollKey = state.editingPath,
                     modifier = Modifier.fillMaxSize().offset {
                         val x = if (isTransitioning) offsetX.value - slideTargetX else offsetX.value
                         IntOffset(x.roundToInt(), 0)
