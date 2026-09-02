@@ -902,9 +902,9 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         }
     }
 
-    fun hasAdjacentNote(delta: Int): Boolean {
+    fun peekAdjacentNote(delta: Int): Note? {
         val s = _ui.value
-        val currentPath = s.editingPath ?: return false
+        val currentPath = s.editingPath ?: return null
         val context = s.readerContext
         val comp = noteComparator(s.sortMode, s.pinned)
         val pool: List<Note> = if (context != null)
@@ -912,8 +912,11 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         else
             s.tree.notes.filter { it.parent == s.editingParent }.sortedWith(comp)
         val idx = pool.indexOfFirst { it.path == currentPath }
-        return idx >= 0 && pool.getOrNull(idx + delta) != null
+        if (idx < 0) return null
+        return pool.getOrNull(idx + delta)
     }
+
+    fun hasAdjacentNote(delta: Int): Boolean = peekAdjacentNote(delta) != null
 
     fun navigateReader(delta: Int) {
         val s = _ui.value

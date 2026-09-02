@@ -143,26 +143,16 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                 LocalConfiguration.current.screenWidthDp.dp.toPx()
             }
             val swipeThresholdPx = with(LocalDensity.current) { 55.dp.toPx() }
-            var isTransitioning by remember { mutableStateOf(false) }
-            var slideTargetX by remember { mutableStateOf(0f) }
-            var outgoingTitle by remember { mutableStateOf("") }
-            var outgoingBody by remember { mutableStateOf("") }
-            var outgoingParentPath by remember { mutableStateOf("") }
-            var transitionStartPath by remember { mutableStateOf<String?>(null) }
-            var slideOutVersion by remember { mutableStateOf(0) }
 
-            // End the transition only after BOTH animation done (slideOutVersion) AND the new
-            // note's editingPath has changed from the one we left. navigateReader now updates
-            // editingPath synchronously (using preview content), so this fires correctly
-            // without any timeout fallback.
-            LaunchedEffect(state.editingPath, slideOutVersion) {
-                if (isTransitioning && slideOutVersion > 0 && state.editingPath != transitionStartPath) {
-                    isTransitioning = false
-                    offsetX.snapTo(0f)
-                    slideOutVersion = 0
-                    transitionStartPath = null
-                }
-            }
+            // Direction the user is currently swiping: -1 = right (toward prev), +1 = left (toward next), 0 = idle
+            var dragDirection by remember { mutableStateOf(0) }
+            // Whether a commit-animation is in flight (finger released past threshold)
+            var isCommitting by remember { mutableStateOf(false) }
+            // Content of the note adjacent in the swipe direction, preloaded at drag start
+            var adjacentTitle by remember { mutableStateOf("") }
+            var adjacentBody by remember { mutableStateOf("") }
+            var adjacentParent by remember { mutableStateOf("") }
+            var hasAdjacent by remember { mutableStateOf(false) }
 
             Box(
                 Modifier
@@ -171,75 +161,85 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                         var totalDrag = 0f
                         detectHorizontalDragGestures(
                             onDragEnd = {
-                                when {
-                                    totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> {
-                                        val s = viewModel.uiState.value
-                                        outgoingTitle = s.editingTitle.text
-                                        outgoingBody = s.editingBody.text
-                                        outgoingParentPath = s.editingParent
-                                        transitionStartPath = s.editingPath
-                                        slideTargetX = screenWidthPx
-                                        isTransitioning = true
-                                        viewModel.navigateReader(-1)
-                                        coroutineScope.launch {
-                                            offsetX.animateTo(screenWidthPx, tween(250, easing = FastOutSlowInEasing))
-                                            slideOutVersion++
-                                        }
+                                val delta = when {
+                                    totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> -1
+                                    totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> 1
+                                    else -> 0
+                                }
+                                totalDrag = 0f
+                                if (delta != 0) {
+                                    // Commit: animate both notes to final positions, then switch
+                                    val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
+                                    isCommitting = true
+                                    coroutineScope.launch {
+                                        offsetX.animateTo(targetX, tween(260, easing = FastOutSlowInEasing))
+                                        // Switch note content, then snap offsetX back to 0 atomically
+                                        viewModel.navigateReader(delta)
+                                        offsetX.snapTo(0f)
+                                        isCommitting = false
+                                        dragDirection = 0
+                                        hasAdjacent = false
                                     }
-                                    totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> {
-                                        val s = viewModel.uiState.value
-                                        outgoingTitle = s.editingTitle.text
-                                        outgoingBody = s.editingBody.text
-                                        outgoingParentPath = s.editingParent
-                                        transitionStartPath = s.editingPath
-                                        slideTargetX = -screenWidthPx
-                                        isTransitioning = true
-                                        viewModel.navigateReader(1)
-                                        coroutineScope.launch {
-                                            offsetX.animateTo(-screenWidthPx, tween(250, easing = FastOutSlowInEasing))
-                                            slideOutVersion++
-                                        }
-                                    }
-                                    else -> coroutineScope.launch {
+                                } else {
+                                    // Cancel: snap both notes back
+                                    dragDirection = 0
+                                    hasAdjacent = false
+                                    coroutineScope.launch {
                                         offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
                                     }
                                 }
-                                totalDrag = 0f
                             },
                             onDragCancel = {
                                 totalDrag = 0f
-                                coroutineScope.launch { offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f)) }
+                                dragDirection = 0
+                                hasAdjacent = false
+                                coroutineScope.launch {
+                                    offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
+                                }
                             },
                             onHorizontalDrag = { _, dragAmount ->
-                                if (!isTransitioning) {
+                                if (!isCommitting) {
                                     totalDrag += dragAmount
+                                    // Detect direction on first significant drag and preload the
+                                    // adjacent note's preview so it's visible from the first frame
+                                    if (dragDirection == 0 && kotlin.math.abs(totalDrag) > 8f) {
+                                        val dir = if (totalDrag > 0) -1 else 1
+                                        dragDirection = dir
+                                        val adj = viewModel.peekAdjacentNote(dir)
+                                        hasAdjacent = adj != null
+                                        if (adj != null) {
+                                            adjacentTitle = adj.title
+                                            adjacentBody = adj.preview
+                                            adjacentParent = adj.parent
+                                        }
+                                    }
                                     coroutineScope.launch { offsetX.snapTo(offsetX.value + dragAmount) }
                                 }
                             },
                         )
                     }
             ) {
-                // Outgoing note: captured snapshot sliding away (only during transition)
-                if (isTransitioning) {
+                // Adjacent note: already positioned at ±screenWidth from the current note,
+                // so it slides into view continuously as the finger moves — no flash, no jump.
+                if (hasAdjacent && (dragDirection != 0 || isCommitting)) {
+                    val adjX = when {
+                        dragDirection < 0 -> offsetX.value - screenWidthPx  // prev enters from left
+                        else              -> offsetX.value + screenWidthPx  // next enters from right
+                    }
                     RenderView(
-                        title = outgoingTitle,
-                        body = outgoingBody,
-                        noteParentPath = outgoingParentPath,
-                        modifier = Modifier.fillMaxSize()
-                            .offset { IntOffset(offsetX.value.roundToInt(), 0) },
+                        title = adjacentTitle,
+                        body = adjacentBody,
+                        noteParentPath = adjacentParent,
+                        modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
                     )
                 }
-                // Incoming / current note: slides in from the opposite side during transition,
-                // or simply sits at offsetX during normal dragging
+                // Current note: tracks finger 1:1, slides off when committed
                 RenderView(
                     title = state.editingTitle.text,
                     body = state.editingBody.text,
                     noteParentPath = state.editingParent,
                     scrollKey = state.editingPath,
-                    modifier = Modifier.fillMaxSize().offset {
-                        val x = if (isTransitioning) offsetX.value - slideTargetX else offsetX.value
-                        IntOffset(x.roundToInt(), 0)
-                    },
+                    modifier = Modifier.fillMaxSize().offset { IntOffset(offsetX.value.roundToInt(), 0) },
                     onWikiLink = { viewModel.openWikiLink(it) },
                     onHashtag = { viewModel.setReaderContext(it) },
                 )
