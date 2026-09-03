@@ -918,6 +918,18 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     fun hasAdjacentNote(delta: Int): Boolean = peekAdjacentNote(delta) != null
 
+    // Body content prefetched while the user is mid-drag, keyed by note path.
+    // navigateReader drains this cache first so no async read is needed post-animation.
+    private val prefetchCache = java.util.concurrent.ConcurrentHashMap<String, String>(4)
+
+    fun prefetchNote(path: String) {
+        if (prefetchCache.containsKey(path)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val body = repo.read(path) ?: return@launch
+            prefetchCache[path] = body
+        }
+    }
+
     fun navigateReader(delta: Int) {
         val s = _ui.value
         val currentPath = s.editingPath ?: return
@@ -953,8 +965,11 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             )
         }
         viewModelScope.launch {
-            var body = repo.read(target.path)
-            if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
+            var body = prefetchCache.remove(target.path)
+            if (body == null) {
+                body = repo.read(target.path)
+                if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
+            }
             body ?: return@launch
             if (_ui.value.editingPath != target.path) return@launch
             val bodyTfv = TextFieldValue(body, TextRange(0))

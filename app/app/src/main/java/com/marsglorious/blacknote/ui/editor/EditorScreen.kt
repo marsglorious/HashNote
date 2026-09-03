@@ -170,13 +170,12 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                 if (delta != 0) {
                                     val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
                                     isCommitting = true
-                                    // Fire navigateReader immediately so the full body loads
-                                    // DURING the animation rather than after it. The adjacent
-                                    // pane reads live state in commit mode, so the content
-                                    // arrives without a secondary jump after the slide ends.
-                                    viewModel.navigateReader(delta)
                                     coroutineScope.launch {
                                         offsetX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing))
+                                        // Prefetch has been loading the full body since drag-direction
+                                        // was detected; navigateReader drains the cache so the
+                                        // content switch is instant with no async read after the slide.
+                                        viewModel.navigateReader(delta)
                                         offsetX.snapTo(0f)
                                         isCommitting = false
                                         dragDirection = 0
@@ -213,6 +212,9 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                             adjacentTitle = adj.title
                                             adjacentBody = adj.preview
                                             adjacentParent = adj.parent
+                                            // Start loading the full body now so it's in the
+                                            // prefetch cache by the time the animation ends.
+                                            viewModel.prefetchNote(adj.path)
                                         }
                                     }
                                     coroutineScope.launch { offsetX.snapTo(offsetX.value + dragAmount) }
@@ -221,31 +223,20 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                         )
                     }
             ) {
-                // Adjacent pane: during drag shows the preloaded preview (fast, from Note pool).
-                // During commit, switches to live state so the full body loads into this pane
-                // as the animation plays — by the time the slide ends, full content is visible.
+                // Adjacent pane: frozen preview content throughout drag and commit animation.
+                // Content never updates mid-slide — the prefetch ensures the full body is
+                // ready the moment navigateReader fires after the animation ends.
                 if (hasAdjacent && (dragDirection != 0 || isCommitting)) {
                     val adjX = when {
                         dragDirection < 0 -> offsetX.value - screenWidthPx  // prev enters from left
                         else              -> offsetX.value + screenWidthPx  // next enters from right
                     }
-                    if (isCommitting) {
-                        RenderView(
-                            title = state.editingTitle.text,
-                            body = state.editingBody.text,
-                            noteParentPath = state.editingParent,
-                            hideMetadata = true,
-                            modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
-                        )
-                    } else {
-                        RenderView(
-                            title = adjacentTitle,
-                            body = adjacentBody,
-                            noteParentPath = adjacentParent,
-                            hideMetadata = true,
-                            modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
-                        )
-                    }
+                    RenderView(
+                        title = adjacentTitle,
+                        body = adjacentBody,
+                        noteParentPath = adjacentParent,
+                        modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
+                    )
                 }
                 // Current note: tracks finger 1:1, slides off screen when committed.
                 // After snap the current pane (now at 0) holds the settled final content.
@@ -254,7 +245,6 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                     body = state.editingBody.text,
                     noteParentPath = state.editingParent,
                     scrollKey = state.editingPath,
-                    hideMetadata = true,
                     modifier = Modifier.fillMaxSize().offset { IntOffset(offsetX.value.roundToInt(), 0) },
                     onWikiLink = { viewModel.openWikiLink(it) },
                     onHashtag = { viewModel.setReaderContext(it) },
