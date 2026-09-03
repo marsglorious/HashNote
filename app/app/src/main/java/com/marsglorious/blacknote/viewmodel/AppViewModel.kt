@@ -607,7 +607,10 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         // Field update must be synchronous — see HANDOVER gotcha 8 (IME desync).
         _ui.update { it.copy(query = q) }
         searchJob?.cancel()
-        searchJob = viewModelScope.launch {
+        // Filtering, highlight computation and sorting run off the main thread so typing
+        // stays smooth on large trees. _ui.update is thread-safe; the query-mismatch guards
+        // below discard any result that a newer keystroke has superseded.
+        searchJob = viewModelScope.launch(Dispatchers.Default) {
             if (q.isBlank()) {
                 _ui.update { s ->
                     if (s.query.isNotBlank()) return@update s
@@ -618,6 +621,9 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 }
                 return@launch
             }
+            // Debounce: coalesce rapid keystrokes so we only search once typing settles.
+            // Cancellation makes the abandoned work cheap.
+            delay(90.milliseconds)
             val needle = q.trim()
             val notes = _ui.value.tree.notes
             // Strict case-insensitive substring match on title / preview / label / tags —
@@ -687,12 +693,15 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         if (query.isNotBlank()) return notes
         if (folders.isEmpty()) return notes
         val rootParents = folders.filter { it.depth == 0 }.map { it.parent }.toSet()
+        // Index folders by path once so the parent-chain walk below is O(1) per hop
+        // rather than a linear scan of all folders — this runs on every list update.
+        val foldersByPath = folders.associateBy { it.path }
         return notes.filter { n ->
             if (n.parent in rootParents) return@filter true
             var p = n.parent
             while (true) {
                 if (p in expanded) {
-                    val f = folders.firstOrNull { it.path == p } ?: return@filter true
+                    val f = foldersByPath[p] ?: return@filter true
                     if (f.depth == 0) return@filter true
                     p = f.parent
                 } else return@filter false
