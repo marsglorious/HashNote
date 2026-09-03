@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.CreateNewFolder
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Menu
@@ -44,6 +45,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.draw.rotate
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import com.marsglorious.blacknote.data.FolderInfo
 import com.marsglorious.blacknote.data.Note
+import com.marsglorious.blacknote.data.NoteRating
 import com.marsglorious.blacknote.data.safUriToFilePath
 import com.marsglorious.blacknote.ui.theme.MdColors
 import com.marsglorious.blacknote.viewmodel.AppViewModel
@@ -69,6 +72,8 @@ import java.util.Locale
 
 @Composable
 fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: () -> Unit = {}) {
+    val selecting = state.selectedPaths.isNotEmpty()
+    androidx.activity.compose.BackHandler(enabled = selecting) { viewModel.clearSelection() }
     val context = LocalContext.current
     val pickFolder = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -120,19 +125,28 @@ fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: (
                 )
                 Spacer(Modifier.height(6.dp))
             }
-            SearchBarWithMenu(
-                query = state.query,
-                onQuery = { viewModel.setQuery(it) },
-                listMode = state.listMode,
-                sortMode = state.sortMode,
-                onSortMode = { viewModel.setSortMode(it) },
-                onToggleListMode = { viewModel.toggleListMode() },
-                onOpenTrash = { viewModel.openTrash() },
-                onOpenSettings = { viewModel.openSettings() },
-                onNewFolder = { viewModel.openNewFolderDialog() },
-                onRefresh = { viewModel.refreshTree() },
-                onRunTests = { viewModel.runSelfTests() },
-            )
+            if (selecting) {
+                SelectionBar(
+                    count = state.selectedPaths.size,
+                    onClear = { viewModel.clearSelection() },
+                    onMoveAll = { viewModel.startMoveSelection() },
+                    onDeleteAll = { viewModel.deleteSelectionToTrash() },
+                )
+            } else {
+                SearchBarWithMenu(
+                    query = state.query,
+                    onQuery = { viewModel.setQuery(it) },
+                    listMode = state.listMode,
+                    sortMode = state.sortMode,
+                    onSortMode = { viewModel.setSortMode(it) },
+                    onToggleListMode = { viewModel.toggleListMode() },
+                    onOpenTrash = { viewModel.openTrash() },
+                    onOpenSettings = { viewModel.openSettings() },
+                    onNewFolder = { viewModel.openNewFolderDialog() },
+                    onRefresh = { viewModel.refreshTree() },
+                    onRunTests = { viewModel.runSelfTests() },
+                )
+            }
             Spacer(Modifier.height(8.dp))
             val nothing = state.tree.notes.isEmpty() && state.tree.folders.isEmpty()
             when {
@@ -221,6 +235,7 @@ private fun SelfTestDialog(
 
 @Composable
 private fun ListView(state: UiState, viewModel: AppViewModel) {
+    val selecting = state.selectedPaths.isNotEmpty()
     val rows = remember(state.tree, state.expandedFolders, state.visibleNotes, state.query, state.sortMode, state.pinned) {
         buildRows(state)
     }
@@ -296,12 +311,15 @@ private fun ListView(state: UiState, viewModel: AppViewModel) {
                         locationLabel = absolutePathFromUri(row.note.path),
                         showLocation = state.showFileLocation,
                         pinned = row.note.path in state.pinned,
-                        // Notes nested in a folder carry that folder's colour; top-level notes don't.
                         accentColor = if (row.indent > 0) MdColors.folderColor(row.note.parent) else null,
                         titleHighlights = hl?.first.orEmpty(),
                         previewHighlights = hl?.second.orEmpty(),
-                        onClick = { viewModel.openNote(row.note) },
-                        onLongClick = { viewModel.openNoteMenu(row.note.path) },
+                        isSelected = row.note.path in state.selectedPaths,
+                        onClick = {
+                            if (selecting) viewModel.toggleNoteSelection(row.note.path)
+                            else viewModel.openNote(row.note)
+                        },
+                        onLongClick = { viewModel.toggleNoteSelection(row.note.path) },
                         showMenu = state.noteMenuFor == row.note.path,
                         onDismissMenu = { viewModel.closeNoteMenu() },
                         onMove = { viewModel.startMove(row.note.path, row.note.parent) },
@@ -310,6 +328,7 @@ private fun ListView(state: UiState, viewModel: AppViewModel) {
                         onPin = { viewModel.togglePin(row.note.path) },
                         onShare = { viewModel.shareNote(row.note) },
                         onTagClick = { tag -> viewModel.setQuery(tag) },
+                        onSetRating = { rating -> viewModel.setRating(row.note.path, rating) },
                         modifier = itemAnim,
                     )
                 }
@@ -320,6 +339,35 @@ private fun ListView(state: UiState, viewModel: AppViewModel) {
             state = listState,
             modifier = Modifier.align(Alignment.CenterEnd),
         )
+    }
+}
+
+@Composable
+private fun SelectionBar(count: Int, onClear: () -> Unit, onMoveAll: () -> Unit, onDeleteAll: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MdColors.SurfaceHi)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+    ) {
+        IconButton(onClick = onClear, modifier = Modifier.size(40.dp)) {
+            Icon(Icons.Outlined.Close, "Clear selection", tint = MdColors.OnSurface)
+        }
+        Spacer(Modifier.width(4.dp))
+        Text(
+            "$count selected",
+            style = MaterialTheme.typography.titleSmall,
+            color = MdColors.OnSurface,
+            modifier = Modifier.weight(1f),
+        )
+        IconButton(onClick = onMoveAll, modifier = Modifier.size(40.dp)) {
+            Icon(Icons.Outlined.MoveToInbox, "Move selected", tint = MdColors.OnSurface)
+        }
+        IconButton(onClick = onDeleteAll, modifier = Modifier.size(40.dp)) {
+            Icon(Icons.Outlined.DeleteOutline, "Delete selected", tint = MdColors.DangerFg)
+        }
     }
 }
 
@@ -458,6 +506,7 @@ private fun FolderCard(
                 .height(IntrinsicSize.Min)
                 .clip(RoundedCornerShape(14.dp))
                 .background(if (expanded) MdColors.FolderBgExpanded else MdColors.FolderBg)
+                .semantics(mergeDescendants = true) {}
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         ) {
             // The colour stripe + tinted icon are what tie this folder to its notes below.
@@ -510,6 +559,7 @@ internal fun NoteCard(
     accentColor: androidx.compose.ui.graphics.Color? = null,
     titleHighlights: List<Int> = emptyList(),
     previewHighlights: List<Int> = emptyList(),
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     showMenu: Boolean,
@@ -520,6 +570,7 @@ internal fun NoteCard(
     onPin: () -> Unit = {},
     onShare: () -> Unit = {},
     onTagClick: (String) -> Unit = {},
+    onSetRating: (NoteRating?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val titleText = note.title.ifBlank { "Untitled" }
@@ -532,7 +583,9 @@ internal fun NoteCard(
                 .height(IntrinsicSize.Min)
                 .testTag("note_card_${note.title.ifBlank { "Untitled" }}")
                 .clip(RoundedCornerShape(16.dp))
-                .background(MdColors.Surface)
+                .background(if (isSelected) MdColors.Accent.copy(alpha = 0.15f) else MdColors.Surface)
+                .then(if (isSelected) Modifier.border(1.dp, MdColors.Accent.copy(alpha = 0.50f), RoundedCornerShape(16.dp)) else Modifier)
+                .semantics(mergeDescendants = true) {}
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
             if (accentColor != null) {
@@ -573,7 +626,14 @@ internal fun NoteCard(
                     Spacer(Modifier.width(6.dp))
                 }
                 Text(
-                    formatDate(note.displayMillis),
+                    when {
+                        // Frontmatter dates are UTC midnight — divisible by 86400000; show date only
+                        note.createdMillis > 0L && note.createdMillis % 86_400_000L == 0L ->
+                            formatDateOnly(note.createdMillis)
+                        // File birth time (has a real time component); show full datetime
+                        note.createdMillis > 0L -> formatDate(note.createdMillis)
+                        else -> formatDate(note.modifiedMillis)
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MdColors.MetaText,
                 )
@@ -585,6 +645,21 @@ internal fun NoteCard(
                         color = MdColors.Cyan,
                         fontWeight = FontWeight.Bold,
                     )
+                }
+                val noteRating = note.rating
+                if (noteRating != null) {
+                    Spacer(Modifier.width(6.dp))
+                    val rc = MdColors.ratingColor(noteRating)
+                    val rs = RoundedCornerShape(5.dp)
+                    Box(
+                        Modifier
+                            .clip(rs)
+                            .background(Brush.verticalGradient(listOf(rc.copy(alpha = 0.52f), rc.copy(alpha = 0.28f))))
+                            .border(1.dp, rc.copy(alpha = 0.55f), rs)
+                            .padding(horizontal = 3.dp, vertical = 0.dp)
+                    ) {
+                        Text("#${noteRating.key}", fontSize = 9.sp, color = rc, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
             if (note.preview.isNotBlank()) {
@@ -639,6 +714,46 @@ internal fun NoteCard(
             DropdownMenuItem(text = { Text("Delete", color = MdColors.OnSurface) },
                 leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MdColors.OnSurfaceDim) },
                 onClick = onDelete)
+            HorizontalDivider(color = MdColors.Divider)
+            for (r in NoteRating.entries) {
+                val isCurrent = note.rating == r
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            r.displayName,
+                            color = if (isCurrent) MdColors.ratingColor(r) else MdColors.OnSurface,
+                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                        )
+                    },
+                    leadingIcon = {
+                        Box(
+                            Modifier
+                                .size(10.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(MdColors.ratingColor(r))
+                        )
+                    },
+                    onClick = { onSetRating(if (isCurrent) null else r) },
+                )
+            }
+        }
+        if (isSelected) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 6.dp)
+                    .size(20.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MdColors.Accent),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Outlined.Check,
+                    contentDescription = "Selected",
+                    tint = MdColors.Background,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
         }
     }
 }
@@ -747,7 +862,11 @@ private fun EmptyNotesPlaceholder() {
 }
 
 private val dateFmt = SimpleDateFormat("d/M/yy, h:mm a", Locale.getDefault())
+private val dateFmtDateOnly = SimpleDateFormat("d/M/yy", Locale.getDefault()).also {
+    it.timeZone = java.util.TimeZone.getTimeZone("UTC")
+}
 private fun formatDate(ms: Long): String = dateFmt.format(Date(ms)).lowercase()
+private fun formatDateOnly(ms: Long): String = dateFmtDateOnly.format(Date(ms))
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable

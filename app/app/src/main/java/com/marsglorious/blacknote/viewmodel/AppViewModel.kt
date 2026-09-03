@@ -924,6 +924,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     fun prefetchNote(path: String) {
         if (prefetchCache.containsKey(path)) return
+        if (prefetchCache.size >= 4) prefetchCache.clear()
         viewModelScope.launch(Dispatchers.IO) {
             val body = repo.read(path) ?: return@launch
             prefetchCache[path] = body

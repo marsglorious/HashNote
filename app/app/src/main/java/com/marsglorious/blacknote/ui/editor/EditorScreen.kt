@@ -235,6 +235,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                         title = adjacentTitle,
                         body = adjacentBody,
                         noteParentPath = adjacentParent,
+                        enableSelection = false,
                         modifier = Modifier.fillMaxSize().offset { IntOffset(adjX.roundToInt(), 0) },
                     )
                 }

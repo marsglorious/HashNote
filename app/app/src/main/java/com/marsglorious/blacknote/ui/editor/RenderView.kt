@@ -49,11 +49,12 @@ fun RenderView(
     onWikiLink: ((String) -> Unit)? = null,
     onHashtag: ((String) -> Unit)? = null,
     scrollKey: Any? = null,
+    enableSelection: Boolean = true,
 ) {
     val scroll = rememberScrollState()
     LaunchedEffect(scrollKey) { scroll.scrollTo(0) }
     val blocks = remember(body, onWikiLink, onHashtag) { splitIntoBlocks(body) }
-    SelectionContainer {
+    val content: @Composable () -> Unit = {
     Box(
         modifier
             .fillMaxWidth()
@@ -93,7 +94,8 @@ fun RenderView(
             }
         }
     }
-    } // SelectionContainer
+    }
+    if (enableSelection) SelectionContainer(content = content) else content()
 }
 
 @Composable
