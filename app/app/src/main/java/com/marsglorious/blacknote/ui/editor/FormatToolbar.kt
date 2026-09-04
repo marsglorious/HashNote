@@ -2,7 +2,9 @@ package com.marsglorious.blacknote.ui.editor
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
@@ -14,6 +16,7 @@ import androidx.compose.material.icons.outlined.FormatListBulleted
 import androidx.compose.material.icons.outlined.FormatListNumbered
 import androidx.compose.material.icons.outlined.FormatStrikethrough
 import androidx.compose.material.icons.outlined.FormatUnderlined
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Tag
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -33,24 +36,27 @@ fun FormatToolbar(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onHashtag: () -> Unit = {},
+    onInsertImage: () -> Unit = {},
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(MdColors.SurfaceHi)
+            .horizontalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         ToolButton(Icons.AutoMirrored.Outlined.Undo, "Undo", enabled = state.canUndo, onClick = onUndo)
         ToolButton(Icons.AutoMirrored.Outlined.Redo, "Redo", enabled = state.canRedo, onClick = onRedo)
+        ToolButton(Icons.Outlined.Image, "Insert image", onClick = onInsertImage)
+        ToolButton(Icons.Outlined.Tag, "Suggest hashtags", onClick = onHashtag)
         ToolButton(Icons.Outlined.FormatBold, "Format bold")         { onApply(FormatKind.BOLD) }
         ToolButton(Icons.Outlined.FormatItalic, "Format italic")       { onApply(FormatKind.ITALIC) }
         ToolButton(Icons.Outlined.FormatUnderlined, "Format underline")   { onApply(FormatKind.UNDERLINE) }
         ToolButton(Icons.Outlined.FormatStrikethrough, "Format strikethrough"){ onApply(FormatKind.STRIKE) }
         ToolButton(Icons.Outlined.FormatListNumbered, "Format ordered list") { onApply(FormatKind.ORDERED_LIST) }
         ToolButton(Icons.AutoMirrored.Outlined.FormatListBulleted, "Format bullet list") { onApply(FormatKind.BULLET_LIST) }
-        ToolButton(Icons.Outlined.Tag, "Suggest hashtags", onClick = onHashtag)
     }
 }
 

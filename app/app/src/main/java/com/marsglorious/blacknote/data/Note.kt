@@ -10,8 +10,11 @@ data class Note(
     val tags: List<String>,
     val label: String?,
 ) {
-    /** Date to show on cards — front-matter `created` wins, else file mtime. */
+    /** Date to show on cards — front-matter `created` or file birth time wins, else file mtime. */
     val displayMillis: Long get() = if (createdMillis > 0) createdMillis else modifiedMillis
+
+    /** Rating derived from hashtags in the note body — whichever rating tag is present. */
+    val rating: NoteRating? get() = tags.firstNotNullOfOrNull { NoteRating.fromKey(it) }
 
     companion object {
         fun fromMeta(m: NoteMeta) = Note(
@@ -27,13 +30,14 @@ data class Note(
     }
 
     fun toMeta() = NoteMeta(path, parent, title, preview, modifiedMillis, createdMillis, tags, label)
+
+    /** True if this note belongs to a hashtag context — either explicit tag or parent folder name. */
+    fun matchesContext(context: String): Boolean {
+        val lc = context.lowercase()
+        return tags.any { it.lowercase() == lc } ||
+            parent.substringAfterLast('/').lowercase() == lc
+    }
 }
 
-/**
- * Folder name we move deleted notes into. Plain "Trash" (no dot) — Samsung's
- * ExternalStorageProvider and several others silently fail to create dot-prefixed
- * directories or hide them from listFiles() after creation. We still recognise the
- * legacy ".Trash" for users who have data there already (see [TRASH_FOLDER_LEGACY]).
- */
 const val TRASH_FOLDER_NAME = "Trash"
 const val TRASH_FOLDER_LEGACY = ".Trash"

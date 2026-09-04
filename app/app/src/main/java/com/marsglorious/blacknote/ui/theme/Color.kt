@@ -1,12 +1,15 @@
 package com.marsglorious.blacknote.ui.theme
 
 import androidx.compose.ui.graphics.Color
+import com.marsglorious.blacknote.data.NoteRating
 
 object MdColors {
-    val Background     = Color(0xFF0F0F0F)
-    val Surface        = Color(0xFF181818)
-    val SurfaceHi      = Color(0xFF222222)
-    val SurfaceHi2     = Color(0xFF2A2A2A)
+    val Background       = Color(0xFF0F0F0F)
+    val ReaderBackground = Color(0xFF0C1525)  // deep navy — distinct from edit mode at a glance
+    val ReaderSurface    = Color(0xFF132040)  // top bar / divider in reader mode
+    val Surface          = Color(0xFF181818)
+    val SurfaceHi        = Color(0xFF222222)
+    val SurfaceHi2       = Color(0xFF2A2A2A)
     val OnSurface      = Color(0xFFECECEC)
     val OnSurfaceDim   = Color(0xFFA0A0A0)
     val OnSurfaceFaint = Color(0xFF6B6B6B)
@@ -27,6 +30,12 @@ object MdColors {
     // Destructive confirmations (delete forever, empty trash).
     val DangerBg = Color(0xFF4A2226)
     val DangerFg = Color(0xFFF2B8BB)
+
+    // Note ratings — dot colours shown on note cards and in the editor.
+    val RatingJunk   = Color(0xFF6B6B6B)  // grey  — low signal noise
+    val RatingLow    = Color(0xFFD4954A)  // amber
+    val RatingMedium = Color(0xFF8AB4F8)  // blue  — same as accent, readable neutral
+    val RatingGood   = Color(0xFF81C995)  // green
 
     // Each folder is assigned one of these accent colours, used as a left edge-stripe on the
     // folder row and on every note that lives inside it — so membership reads by colour rather
@@ -51,4 +60,12 @@ object MdColors {
     /** Stable colour for a hashtag, derived from the lowercase tag name. */
     fun hashtagColor(tag: String): Color =
         FolderPalette[(tag.lowercase().hashCode() and 0x7FFFFFFF) % FolderPalette.size]
+
+    fun ratingColor(rating: NoteRating?): Color = when (rating) {
+        NoteRating.JUNK   -> RatingJunk
+        NoteRating.LOW    -> RatingLow
+        NoteRating.MEDIUM -> RatingMedium
+        NoteRating.GOOD   -> RatingGood
+        null              -> Color.Transparent
+    }
 }

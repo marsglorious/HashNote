@@ -107,7 +107,7 @@ class MainActivity : ComponentActivity() {
                     ) { screen ->
                         when (screen) {
                             Screen.EDITOR   -> EditorScreen(state = ui, viewModel = viewModel,
-                                onBack = { viewModel.closeEditor() })
+                                onBack = { viewModel.navigateBack() })
                             Screen.TRASH    -> TrashScreen(state = ui, viewModel = viewModel)
                             Screen.SETTINGS -> SettingsScreen(viewModel = viewModel)
                             Screen.LIST     -> NoteListScreen(state = ui, viewModel = viewModel, onGrantPermission = { launchStoragePermission() })
@@ -129,6 +129,7 @@ class MainActivity : ComponentActivity() {
                         title = when (task) {
                             is FolderPickerTask.Move -> "Move to…"
                             is FolderPickerTask.Copy -> "Copy to…"
+                            is FolderPickerTask.MoveMany -> "Move ${task.paths.size} notes to…"
                         },
                         folders = ui.tree.folders,
                         rootUri = rootUri,
