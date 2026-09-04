@@ -127,11 +127,11 @@ class AppViewModelFeatureTest {
     fun openingNoteAndClosingWithoutEdits_doesNotWrite() = runTest {
         var writeCalls = 0
         val repo = object : NoteRepository(ctx, null) {
-            override suspend fun write(path: String, parent: String, text: String): Boolean {
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long): Boolean {
                 writeCalls++; return true
             }
             override suspend fun read(path: String) = "hello body"
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
             override suspend fun refreshTree() = TreeSnapshot.EMPTY
         }
         val vm = AppViewModel(app, repo)
@@ -144,11 +144,11 @@ class AppViewModelFeatureTest {
     fun editingNoteBody_writesOnClose() = runTest {
         var writeCalls = 0
         val repo = object : NoteRepository(ctx, null) {
-            override suspend fun write(path: String, parent: String, text: String): Boolean {
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long): Boolean {
                 writeCalls++; return true
             }
             override suspend fun read(path: String) = "edited body"
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
             override suspend fun refreshTree() = TreeSnapshot.EMPTY
         }
         val vm = AppViewModel(app, repo)
@@ -204,8 +204,8 @@ class AppViewModelFeatureTest {
         val repo = object : NoteRepository(ctx, null, fakeFs) {
             override suspend fun create(parentFolder: String?): Pair<String, String> = "/root/Untitled.md" to "/root"
             override suspend fun read(path: String) = "body"
-            override suspend fun write(path: String, parent: String, text: String) = true
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
             override suspend fun refreshTree() = TreeSnapshot.EMPTY
         }
         val vm = AppViewModel(app, repo)
@@ -220,8 +220,8 @@ class AppViewModelFeatureTest {
     fun editingExistingNote_doesNotScrollToTop() = runTest {
         val repo = object : NoteRepository(ctx, null) {
             override suspend fun read(path: String) = "body"
-            override suspend fun write(path: String, parent: String, text: String) = true
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
             override suspend fun refreshTree() = TreeSnapshot.EMPTY
         }
         val vm = AppViewModel(app, repo)
@@ -260,9 +260,9 @@ class AppViewModelFeatureTest {
     fun closingUntitledNoteWithoutTyping_doesNotRenameFile() = runTest {
         var renameCalled = false
         val repo = object : NoteRepository(ctx, null) {
-            override suspend fun write(path: String, parent: String, text: String) = true
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
             override suspend fun read(path: String) = "body"
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String): String {
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long): String {
                 renameCalled = true; return currentUri
             }
         }
@@ -431,8 +431,8 @@ class AppViewModelFeatureTest {
                 emptyList(),
             )
             override suspend fun read(path: String) = "content"
-            override suspend fun write(path: String, parent: String, text: String) = true
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
         }
         val vm = AppViewModel(app, repo)
         vm.refreshTree(); advanceUntilIdle()

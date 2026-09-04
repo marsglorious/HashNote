@@ -82,6 +82,27 @@ private val ratingDetectRegex: Regex = run {
     Regex("""(?<![A-Za-z0-9_/-])#($alt)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
 }
 
+/**
+ * Decide which way a finished reader-mode swipe should commit.
+ *  -1 = navigate to the previous note (finger dragged right, past the threshold)
+ *   1 = navigate to the next note     (finger dragged left,  past the threshold)
+ *   0 = snap back (below threshold, or there is no note in that direction)
+ *
+ * [hasPrev]/[hasNext] are evaluated lazily so we only query the (sorted) note pool for the
+ * direction actually swiped. Pulled out as a pure function so the boundary rules — don't
+ * commit below threshold, don't commit past the first/last note — are unit-testable.
+ */
+internal fun swipeCommitDelta(
+    totalDrag: Float,
+    threshold: Float,
+    hasPrev: () -> Boolean,
+    hasNext: () -> Boolean,
+): Int = when {
+    totalDrag > threshold && hasPrev() -> -1
+    totalDrag < -threshold && hasNext() -> 1
+    else -> 0
+}
+
 @Composable
 fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
     BackHandler { onBack() }
@@ -168,11 +189,11 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                 if (isCommitting) {
                                     totalDrag = 0f
                                 } else {
-                                    val delta = when {
-                                        totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> -1
-                                        totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> 1
-                                        else -> 0
-                                    }
+                                    val delta = swipeCommitDelta(
+                                        totalDrag, swipeThresholdPx,
+                                        hasPrev = { viewModel.hasAdjacentNote(-1) },
+                                        hasNext = { viewModel.hasAdjacentNote(1) },
+                                    )
                                     totalDrag = 0f
                                     if (delta != 0) {
                                         val targetX = if (delta < 0) screenWidthPx else -screenWidthPx

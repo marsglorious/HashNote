@@ -18,6 +18,7 @@ import com.marsglorious.blacknote.data.stableDisplayDesc
 import com.marsglorious.blacknote.data.titleFromFileName
 import com.marsglorious.blacknote.ui.editor.RenderBlock
 import com.marsglorious.blacknote.ui.editor.splitIntoBlocks
+import com.marsglorious.blacknote.ui.editor.swipeCommitDelta
 import com.marsglorious.blacknote.viewmodel.AppViewModel
 import com.marsglorious.blacknote.viewmodel.SortMode
 import com.marsglorious.blacknote.viewmodel.mergeWalkNote
@@ -759,6 +760,50 @@ object SelfTest {
             require(t.rows.size == 2) { "expected 2 rows, got ${t.rows.size}" }
             expect(listOf("Alice", "30"), t.rows[0])
             expect(listOf("Bob", "25"), t.rows[1])
+        })
+
+        // ── Reader-mode swipe commit decision ─────────────────────────────────
+        // The pure decision behind the pager: which way (if any) a finished swipe navigates.
+        // A wrong result here is what would make the pager feel broken — e.g. committing
+        // past the first/last note (nothing to slide to) or firing on a tiny accidental drag.
+
+        val threshold = 55f
+        add(check("Swipe: drag right past threshold → previous note (-1)") {
+            expect(-1, swipeCommitDelta(100f, threshold, hasPrev = { true }, hasNext = { true }))
+        })
+
+        add(check("Swipe: drag left past threshold → next note (+1)") {
+            expect(1, swipeCommitDelta(-100f, threshold, hasPrev = { true }, hasNext = { true }))
+        })
+
+        add(check("Swipe: drag below threshold → snap back (0)") {
+            expect(0, swipeCommitDelta(30f, threshold, hasPrev = { true }, hasNext = { true }))
+            expect(0, swipeCommitDelta(-30f, threshold, hasPrev = { true }, hasNext = { true }))
+        })
+
+        add(check("Swipe: exactly at threshold does not commit (strict >)") {
+            expect(0, swipeCommitDelta(threshold, threshold, hasPrev = { true }, hasNext = { true }))
+            expect(0, swipeCommitDelta(-threshold, threshold, hasPrev = { true }, hasNext = { true }))
+        })
+
+        add(check("Swipe: no previous note → snap back even past threshold (boundary)") {
+            expect(0, swipeCommitDelta(200f, threshold, hasPrev = { false }, hasNext = { true }))
+        })
+
+        add(check("Swipe: no next note → snap back even past threshold (boundary)") {
+            expect(0, swipeCommitDelta(-200f, threshold, hasPrev = { true }, hasNext = { false }))
+        })
+
+        add(check("Swipe: adjacency for the swiped direction only is consulted") {
+            // Dragging right must never consult hasNext, and vice-versa — guards against a
+            // regression where the wrong-direction lookup gates the commit.
+            var prevChecked = false
+            var nextChecked = false
+            swipeCommitDelta(200f, threshold,
+                hasPrev = { prevChecked = true; true },
+                hasNext = { nextChecked = true; true })
+            require(prevChecked) { "dragging right must check hasPrev" }
+            require(!nextChecked) { "dragging right must not check hasNext" }
         })
     }
 

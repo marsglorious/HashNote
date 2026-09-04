@@ -198,8 +198,8 @@ class ViewModelBasicTest {
         // hopping to Dispatchers.IO — otherwise the save coroutine resumes on Main after the
         // test ends and resetMain() has run, throwing from TestMainDispatcher.
         val fakeRepo = object : NoteRepository(ApplicationProvider.getApplicationContext<Context>(), null) {
-            override suspend fun write(path: String, parent: String, text: String) = true
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
         }
         val testVm = AppViewModel(
             ApplicationProvider.getApplicationContext<Context>() as App,
@@ -255,8 +255,8 @@ class ViewModelBasicTest {
             )
             override suspend fun read(path: String) = "body"
             // Keep the closeEditor save on the test scheduler (no real Dispatchers.IO hop).
-            override suspend fun write(path: String, parent: String, text: String) = true
-            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String) = currentUri
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
         }
         val testVm = AppViewModel(ApplicationProvider.getApplicationContext<Context>() as App, fakeRepo)
         testVm.refreshTree()

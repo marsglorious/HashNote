@@ -4,6 +4,8 @@ import com.marsglorious.blacknote.data.NoteMeta
 import com.marsglorious.blacknote.data.SearchIndex
 import com.marsglorious.blacknote.data.extractMeta
 import com.marsglorious.blacknote.data.searchNotes
+import com.marsglorious.blacknote.ui.editor.swipeCommitDelta
+import org.junit.Assert.assertFalse
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -129,5 +131,48 @@ class CoreLogicTest {
 
         idx.retain(emptyList())
         assertTrue(idx.allSorted(10u).isEmpty())
+    }
+
+    // ── Reader-mode swipe commit decision ──────────────────────────────────
+
+    @Test
+    fun swipeCommitDelta_dragRightPastThreshold_goesToPrevious() {
+        assertEquals(-1, swipeCommitDelta(100f, 55f, hasPrev = { true }, hasNext = { true }))
+    }
+
+    @Test
+    fun swipeCommitDelta_dragLeftPastThreshold_goesToNext() {
+        assertEquals(1, swipeCommitDelta(-100f, 55f, hasPrev = { true }, hasNext = { true }))
+    }
+
+    @Test
+    fun swipeCommitDelta_belowThreshold_snapsBack() {
+        assertEquals(0, swipeCommitDelta(30f, 55f, hasPrev = { true }, hasNext = { true }))
+        assertEquals(0, swipeCommitDelta(-30f, 55f, hasPrev = { true }, hasNext = { true }))
+    }
+
+    @Test
+    fun swipeCommitDelta_exactlyAtThreshold_doesNotCommit() {
+        assertEquals(0, swipeCommitDelta(55f, 55f, hasPrev = { true }, hasNext = { true }))
+        assertEquals(0, swipeCommitDelta(-55f, 55f, hasPrev = { true }, hasNext = { true }))
+    }
+
+    @Test
+    fun swipeCommitDelta_noNoteInDirection_snapsBackAtBoundary() {
+        // At the first note: dragging right (toward prev) must not commit.
+        assertEquals(0, swipeCommitDelta(200f, 55f, hasPrev = { false }, hasNext = { true }))
+        // At the last note: dragging left (toward next) must not commit.
+        assertEquals(0, swipeCommitDelta(-200f, 55f, hasPrev = { true }, hasNext = { false }))
+    }
+
+    @Test
+    fun swipeCommitDelta_consultsOnlyTheSwipedDirection() {
+        var prevChecked = false
+        var nextChecked = false
+        swipeCommitDelta(200f, 55f,
+            hasPrev = { prevChecked = true; true },
+            hasNext = { nextChecked = true; true })
+        assertTrue("dragging right must check hasPrev", prevChecked)
+        assertFalse("dragging right must not check hasNext", nextChecked)
     }
 }
