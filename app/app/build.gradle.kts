@@ -14,8 +14,8 @@ android {
         applicationId = "com.marsglorious.blacknote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 93
-        versionName = "1.14.7"
+        versionCode = 94
+        versionName = "1.14.8"
         vectorDrawables { useSupportLibrary = true }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

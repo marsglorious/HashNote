@@ -161,41 +161,56 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                         var totalDrag = 0f
                         detectHorizontalDragGestures(
                             onDragEnd = {
-                                val delta = when {
-                                    totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> -1
-                                    totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> 1
-                                    else -> 0
-                                }
-                                totalDrag = 0f
-                                if (delta != 0) {
-                                    val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
-                                    isCommitting = true
-                                    coroutineScope.launch {
-                                        offsetX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing))
-                                        // Prefetch has been loading the full body since drag-direction
-                                        // was detected; navigateReader drains the cache so the
-                                        // content switch is instant with no async read after the slide.
-                                        viewModel.navigateReader(delta)
-                                        offsetX.snapTo(0f)
-                                        isCommitting = false
+                                // Ignore gesture-end while a commit animation is already running.
+                                // Without this, this gesture's snap-back animateTo would cancel the
+                                // in-flight commit animation, skipping its cleanup and leaving
+                                // isCommitting stuck true — which freezes all further swipes.
+                                if (isCommitting) {
+                                    totalDrag = 0f
+                                } else {
+                                    val delta = when {
+                                        totalDrag > swipeThresholdPx && viewModel.hasAdjacentNote(-1) -> -1
+                                        totalDrag < -swipeThresholdPx && viewModel.hasAdjacentNote(1) -> 1
+                                        else -> 0
+                                    }
+                                    totalDrag = 0f
+                                    if (delta != 0) {
+                                        val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
+                                        isCommitting = true
+                                        coroutineScope.launch {
+                                            // try/finally guarantees the flags reset even if this
+                                            // animation is cancelled (e.g. scope torn down), so the
+                                            // swipe mechanism can never wedge in the committing state.
+                                            try {
+                                                offsetX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing))
+                                                // navigateReader drains the prefetched body so the
+                                                // content switch is instant with no async read.
+                                                viewModel.navigateReader(delta)
+                                                offsetX.snapTo(0f)
+                                            } finally {
+                                                isCommitting = false
+                                                dragDirection = 0
+                                                hasAdjacent = false
+                                            }
+                                        }
+                                    } else {
+                                        // Cancel: snap both notes back
                                         dragDirection = 0
                                         hasAdjacent = false
-                                    }
-                                } else {
-                                    // Cancel: snap both notes back
-                                    dragDirection = 0
-                                    hasAdjacent = false
-                                    coroutineScope.launch {
-                                        offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
+                                        coroutineScope.launch {
+                                            offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
+                                        }
                                     }
                                 }
                             },
                             onDragCancel = {
                                 totalDrag = 0f
-                                dragDirection = 0
-                                hasAdjacent = false
-                                coroutineScope.launch {
-                                    offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
+                                if (!isCommitting) {
+                                    dragDirection = 0
+                                    hasAdjacent = false
+                                    coroutineScope.launch {
+                                        offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
+                                    }
                                 }
                             },
                             onHorizontalDrag = { _, dragAmount ->
