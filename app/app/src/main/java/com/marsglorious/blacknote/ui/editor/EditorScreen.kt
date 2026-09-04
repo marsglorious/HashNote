@@ -237,10 +237,18 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                             onHorizontalDrag = { _, dragAmount ->
                                 if (!isCommitting) {
                                     totalDrag += dragAmount
-                                    // Detect direction on first significant drag and preload the
-                                    // adjacent note's preview so it's visible from the first frame
-                                    if (dragDirection == 0 && kotlin.math.abs(totalDrag) > 8f) {
-                                        val dir = if (totalDrag > 0) -1 else 1
+                                    // Re-evaluate the swipe direction from the CURRENT net drag,
+                                    // not just the first movement. If the finger reverses across
+                                    // zero mid-gesture, the adjacent pane must switch to the note
+                                    // for the new direction — otherwise the pane shows one note
+                                    // while the commit (swipeCommitDelta on the final totalDrag)
+                                    // navigates to another, "swapping to a different note entirely".
+                                    val dir = when {
+                                        totalDrag > 8f -> -1
+                                        totalDrag < -8f -> 1
+                                        else -> 0
+                                    }
+                                    if (dir != 0 && dir != dragDirection) {
                                         dragDirection = dir
                                         val adj = viewModel.peekAdjacentNote(dir)
                                         hasAdjacent = adj != null

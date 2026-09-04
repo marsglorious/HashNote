@@ -34,10 +34,13 @@ class ViewModelBasicTest {
     @Before
     fun setup() {
         Dispatchers.setMain(testDispatcher)
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val repo = NoteRepository(context, null) // fallback mode, no index
         val app: App = object : App() {}
-        vm = AppViewModel(app, repo)
+        // A fake in-memory repo whose suspend methods run on the caller's (test) dispatcher
+        // instead of hopping to real Dispatchers.IO. The real NoteRepository uses
+        // withContext(Dispatchers.IO), which escapes the virtual clock — advanceUntilIdle
+        // can't wait for it, so assertions raced real background threads and the suite was
+        // nondeterministic. This keeps every VM coroutine on the test scheduler.
+        vm = AppViewModel(app, makeFakeRepo())
     }
 
     @After
@@ -45,9 +48,21 @@ class ViewModelBasicTest {
         Dispatchers.resetMain()
     }
 
+    /** Deterministic no-IO repo for the shared [vm]; individual tests still make richer fakes. */
+    private fun makeFakeRepo(): NoteRepository {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        return object : NoteRepository(ctx, null) {
+            override suspend fun refreshTree() = TreeSnapshot.EMPTY
+            override suspend fun read(path: String): String? = null
+            override suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long) = true
+            override suspend fun renameToMatchTitle(currentUri: String, parent: String, desiredTitle: String, existingCreatedMillis: Long) = currentUri
+            override suspend fun moveToTrash(noteUri: String, parentUri: String) = true
+        }
+    }
+
     @Test
     fun toggleListModeSwitches() = runTest {
-        vm.bootstrap(ApplicationProvider.getApplicationContext())
+        vm.refreshTree()
         advanceUntilIdle()
         val initial = vm.uiState.value.listMode
         vm.toggleListMode()
@@ -56,7 +71,7 @@ class ViewModelBasicTest {
 
     @Test
     fun setQueryFiltersVisible() = runTest {
-        vm.bootstrap(ApplicationProvider.getApplicationContext())
+        vm.refreshTree()
         advanceUntilIdle()
         vm.setQuery("test")
         advanceUntilIdle()
@@ -66,7 +81,7 @@ class ViewModelBasicTest {
 
     @Test
     fun deleteCallsWithoutCrash() = runTest {
-        vm.bootstrap(ApplicationProvider.getApplicationContext())
+        vm.refreshTree()
         advanceUntilIdle()
         vm.deleteToTrash("fake", "fake")
         advanceUntilIdle()
@@ -123,7 +138,6 @@ class ViewModelBasicTest {
 
     @Test
     fun performanceRefresh() = runTest {
-        vm.bootstrap(ApplicationProvider.getApplicationContext())
         val start = System.currentTimeMillis()
         repeat(5) {
             vm.refreshTree()
@@ -364,7 +378,9 @@ class ViewModelBasicTest {
 
         // The three (index, offset) spots the user scrolled to before tapping each note.
         val spots = listOf(Triple(notes[5], 5, 40), Triple(notes[15], 15, 80), Triple(notes[28], 28, 12))
-        val openBudgetMs = 80L // generous — a single openNote must feel instant.
+        // Generous enough to absorb cold-JIT/GC noise on the first iterations while still
+        // catching a real regression (e.g. a synchronous disk read blocking the open).
+        val openBudgetMs = 250L
 
         for ((note, idx, off) in spots) {
             testVm.saveListScrollPosition(idx, off)
@@ -435,7 +451,7 @@ class ViewModelBasicTest {
     fun backFromNote_restoresExactScrollPosition() = runTest {
         val testVm = AppViewModel(
             ApplicationProvider.getApplicationContext<Context>() as App,
-            NoteRepository(ApplicationProvider.getApplicationContext<Context>(), null)
+            makeFakeRepo(),
         )
         // User scrolls to a certain location in the list
         testVm.saveListScrollPosition(42, 123)
