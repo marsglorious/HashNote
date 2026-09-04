@@ -210,11 +210,17 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                         hasAdjacent = adj != null
                                         if (adj != null) {
                                             adjacentTitle = adj.title
-                                            adjacentBody = adj.preview
+                                            adjacentBody = adj.preview  // instant placeholder
                                             adjacentParent = adj.parent
-                                            // Start loading the full body now so it's in the
-                                            // prefetch cache by the time the animation ends.
-                                            viewModel.prefetchNote(adj.path)
+                                            // Load the FULL body and swap it into the pane while
+                                            // still dragging, so the incoming note shows complete
+                                            // content as it slides in — not just the preview with
+                                            // the rest popping in after the animation settles.
+                                            coroutineScope.launch {
+                                                viewModel.bodyForSwipe(adj.path)?.let { full ->
+                                                    if (dragDirection == dir) adjacentBody = full
+                                                }
+                                            }
                                         }
                                     }
                                     coroutineScope.launch { offsetX.snapTo(offsetX.value + dragAmount) }

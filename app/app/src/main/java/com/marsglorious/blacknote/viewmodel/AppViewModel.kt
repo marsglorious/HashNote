@@ -940,6 +940,19 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         }
     }
 
+    /**
+     * Read the full body of an adjacent note for the swipe pane, populating the prefetch
+     * cache so the subsequent navigateReader is instant. Returns the full text (not the
+     * truncated preview) so the incoming note shows complete content while it slides in.
+     */
+    suspend fun bodyForSwipe(path: String): String? {
+        prefetchCache[path]?.let { return it }
+        if (prefetchCache.size >= 4) prefetchCache.clear()
+        val body = repo.read(path) ?: return null
+        prefetchCache[path] = body
+        return body
+    }
+
     fun navigateReader(delta: Int) {
         val s = _ui.value
         val currentPath = s.editingPath ?: return
@@ -958,28 +971,29 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val rawTitle = com.marsglorious.blacknote.data.titleFromFileName(fileNameFor(target.path))
         val titleLine = if (isDefaultUntitled(rawTitle)) "" else rawTitle
         val titleTfv = TextFieldValue(titleLine, TextRange(titleLine.length))
-        // Show preview immediately so the slide animation has real content from frame 1.
-        // Full body replaces it in the background once the read finishes.
-        val previewTfv = TextFieldValue(target.preview, TextRange(0))
+        // If the swipe prefetched the full body, use it synchronously so the note appears
+        // complete the instant it settles — no preview→full flash. Otherwise fall back to
+        // the preview and load the full body in the background.
+        val cachedBody = prefetchCache.remove(target.path)
+        val initialText = cachedBody ?: target.preview
+        val initialTfv = TextFieldValue(initialText, TextRange(0))
         openedNoteTitle = titleLine
-        openedNoteBody = target.preview
-        history.reset(EditorSnapshot(titleTfv, previewTfv))
+        openedNoteBody = initialText
+        history.reset(EditorSnapshot(titleTfv, initialTfv))
         _ui.update {
             it.copy(
                 editorMode = EditorMode.RENDER,
                 editingPath = target.path,
                 editingParent = target.parent,
                 editingTitle = titleTfv,
-                editingBody = previewTfv,
+                editingBody = initialTfv,
                 canUndo = false, canRedo = false,
             )
         }
+        if (cachedBody != null) return  // full body already shown; nothing to load
         viewModelScope.launch {
-            var body = prefetchCache.remove(target.path)
-            if (body == null) {
-                body = repo.read(target.path)
-                if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
-            }
+            var body = repo.read(target.path)
+            if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
             body ?: return@launch
             if (_ui.value.editingPath != target.path) return@launch
             val bodyTfv = TextFieldValue(body, TextRange(0))
