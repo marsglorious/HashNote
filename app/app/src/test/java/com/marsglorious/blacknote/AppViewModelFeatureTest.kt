@@ -28,6 +28,19 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import android.os.Environment
+
+/** Scoped shadow: reports MANAGE_EXTERNAL_STORAGE as granted so onFolderPicked runs refreshTree. */
+@Implements(Environment::class)
+class ShadowStorageManagerGranted {
+    companion object {
+        @JvmStatic
+        @Implementation
+        fun isExternalStorageManager(): Boolean = true
+    }
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -49,7 +62,12 @@ class AppViewModelFeatureTest {
     // --- Folder switching must not leak the previous folder's notes ---
 
     @Test
+    @Config(sdk = [34], shadows = [ShadowStorageManagerGranted::class])
     fun switchingFolders_dropsOldFolderNotes() = runTest {
+        // onFolderPicked only refreshes the tree when storage permission is granted.
+        // Robolectric 4.12.2's ShadowEnvironment has no isExternalStorageManager support,
+        // so a scoped custom shadow (below) fakes MANAGE_EXTERNAL_STORAGE = granted;
+        // otherwise refreshTree is skipped and the tree stays empty.
         // Folder selection is now a plain file path (SAF is only used for the picker UI).
         // The switch must wipe the previous folder's notes so mergeSnapshot can't keep
         // them alive as optimistic entries and interleave both folders in the list.
@@ -414,8 +432,9 @@ class AppViewModelFeatureTest {
         assertEquals(listOf("Apple", "Banana", "Cherry"), vm.uiState.value.visibleNotes.map { it.title })
 
         vm.setSortMode(SortMode.DATE_ASC); advanceUntilIdle()
-        // DATE_ASC now sorts by file mtime ascending (was frontmatter created date).
-        assertEquals(listOf("Banana", "Apple", "Cherry"), vm.uiState.value.visibleNotes.map { it.title })
+        // DATE_ASC sorts by displayMillis ascending — created date wins when present.
+        // created: Cherry=100, Apple=200, Banana=300 → Cherry, Apple, Banana.
+        assertEquals(listOf("Cherry", "Apple", "Banana"), vm.uiState.value.visibleNotes.map { it.title })
 
         vm.setSortMode(SortMode.MODIFIED_DESC); advanceUntilIdle()
         assertEquals(listOf("Cherry", "Apple", "Banana"), vm.uiState.value.visibleNotes.map { it.title })

@@ -607,10 +607,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         // Field update must be synchronous — see HANDOVER gotcha 8 (IME desync).
         _ui.update { it.copy(query = q) }
         searchJob?.cancel()
-        // Filtering, highlight computation and sorting run off the main thread so typing
-        // stays smooth on large trees. _ui.update is thread-safe; the query-mismatch guards
-        // below discard any result that a newer keystroke has superseded.
-        searchJob = viewModelScope.launch(Dispatchers.Default) {
+        searchJob = viewModelScope.launch {
             if (q.isBlank()) {
                 _ui.update { s ->
                     if (s.query.isNotBlank()) return@update s
@@ -621,8 +618,8 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 }
                 return@launch
             }
-            // Debounce: coalesce rapid keystrokes so we only search once typing settles.
-            // Cancellation makes the abandoned work cheap.
+            // Debounce: coalesce rapid keystrokes so the filter runs once typing settles
+            // rather than on every character. Cancellation makes abandoned work cheap.
             delay(90.milliseconds)
             val needle = q.trim()
             val notes = _ui.value.tree.notes
