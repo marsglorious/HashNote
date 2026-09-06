@@ -899,6 +899,8 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     fun toggleEditorMode() {
         _ui.update { it.copy(editorMode = if (it.editorMode == EditorMode.EDIT) EditorMode.RENDER else EditorMode.EDIT) }
+        // Entering reader mode starts a swipe session — freeze the pool from the current tree.
+        if (_ui.value.editorMode == EditorMode.RENDER) rebuildReaderPool()
     }
 
     fun setReaderContext(tag: String?) {
@@ -906,23 +908,49 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             val lc = tag?.lowercase()
             s.copy(readerContext = if (lc != null && lc == s.readerContext) null else lc)
         }
+        // Context changed → the set of notes we swipe through changes. Rebuild the frozen pool.
+        rebuildReaderPool()
     }
 
-    fun peekAdjacentNote(delta: Int): Note? {
+    /**
+     * The ordered notes the reader swipes through, FROZEN for the session. Rebuilt only when
+     * the session context changes (enter reader mode, tap a hashtag, open a different note) —
+     * never on every peek. Without this, the live pool was recomputed from tree.notes on each
+     * swipe, and the background enrich pass mutates tree.notes (createdMillis, and the tags
+     * matchesContext relies on), so which note was "adjacent"/"first" shifted mid-session and
+     * a just-opened note could flip to a different one a moment later.
+     */
+    private var readerPool: List<Note> = emptyList()
+
+    fun rebuildReaderPool() {
         val s = _ui.value
-        val currentPath = s.editingPath ?: return null
         val context = s.readerContext
         val comp = noteComparator(s.sortMode, s.pinned)
-        val pool: List<Note> = if (context != null)
+        readerPool = if (context != null)
             s.tree.notes.filter { n -> n.matchesContext(context) }.sortedWith(comp)
         else
             s.tree.notes.filter { it.parent == s.editingParent }.sortedWith(comp)
-        val idx = pool.indexOfFirst { it.path == currentPath }
+    }
+
+    fun peekAdjacentNote(delta: Int): Note? {
+        val currentPath = _ui.value.editingPath ?: return null
+        // Rebuild only if the current note isn't in the frozen pool (fresh session / stale pool).
+        if (readerPool.none { it.path == currentPath }) rebuildReaderPool()
+        val idx = readerPool.indexOfFirst { it.path == currentPath }
         if (idx < 0) return null
-        return pool.getOrNull(idx + delta)
+        return readerPool.getOrNull(idx + delta)
     }
 
     fun hasAdjacentNote(delta: Int): Boolean = peekAdjacentNote(delta) != null
+
+    /** (pageNum, pageTotal) within the frozen reader pool; (0,0) when not in a hashtag context. */
+    fun readerPageInfo(): Pair<Int, Int> {
+        val currentPath = _ui.value.editingPath ?: return 0 to 0
+        if (_ui.value.readerContext == null) return 0 to 0
+        if (readerPool.none { it.path == currentPath }) rebuildReaderPool()
+        val idx = readerPool.indexOfFirst { it.path == currentPath }
+        return if (idx < 0) 0 to 0 else (idx + 1) to readerPool.size
+    }
 
     // Body content prefetched while the user is mid-drag, keyed by note path.
     // navigateReader drains this cache first so no async read is needed post-animation.

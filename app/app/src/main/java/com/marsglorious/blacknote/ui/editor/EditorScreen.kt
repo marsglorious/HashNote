@@ -74,7 +74,6 @@ import com.marsglorious.blacknote.viewmodel.AppViewModel
 import com.marsglorious.blacknote.viewmodel.EditorMode
 import com.marsglorious.blacknote.viewmodel.HashtagSuggestion
 import com.marsglorious.blacknote.viewmodel.UiState
-import com.marsglorious.blacknote.viewmodel.noteComparator
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -128,16 +127,10 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
             .windowInsetsPadding(WindowInsets.systemBars)
             .imePadding(),
     ) {
-        // Page info: current position and total within the active reader context
-        val (pageNum, pageTotal) = remember(
-            state.editingPath, state.readerContext, state.tree.notes, state.sortMode, state.pinned, state.editingParent,
-        ) {
-            val ctx = state.readerContext ?: return@remember 0 to 0
-            val currentPath = state.editingPath ?: return@remember 0 to 0
-            val comp = noteComparator(state.sortMode, state.pinned)
-            val pool = state.tree.notes.filter { n -> n.matchesContext(ctx) }.sortedWith(comp)
-            val idx = pool.indexOfFirst { it.path == currentPath }
-            if (idx < 0) 0 to 0 else (idx + 1) to pool.size
+        // Page info within the FROZEN reader pool. Keyed only on the note + context (not
+        // tree.notes) so the enrich pass doesn't recompute it against a shifting live pool.
+        val (pageNum, pageTotal) = remember(state.editingPath, state.readerContext) {
+            viewModel.readerPageInfo()
         }
 
         val currentRating = remember(state.editingBody.text) {
