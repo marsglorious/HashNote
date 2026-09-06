@@ -951,18 +951,19 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     }
 
     fun navigateReader(delta: Int) {
+        val target = peekAdjacentNote(delta) ?: return
+        navigateReaderTo(target)
+    }
+
+    /**
+     * Navigate the reader to an EXACT note. The swipe UI captures the adjacent note at drag
+     * time and commits to it here, rather than re-deriving pool[idx+delta] at commit — which
+     * could pick a different note (or none) if the background enrich pass re-sorted the pool
+     * during the ~220ms slide, making the note flip to something else just after it settled.
+     */
+    fun navigateReaderTo(target: Note) {
         val s = _ui.value
         val currentPath = s.editingPath ?: return
-        val context = s.readerContext
-        val comp = noteComparator(s.sortMode, s.pinned)
-        val pool: List<Note> = if (context != null) {
-            s.tree.notes.filter { n -> n.matchesContext(context) }.sortedWith(comp)
-        } else {
-            s.tree.notes.filter { it.parent == s.editingParent }.sortedWith(comp)
-        }
-        val idx = pool.indexOfFirst { it.path == currentPath }
-        if (idx < 0) return
-        val target = pool.getOrNull(idx + delta) ?: return
         if (target.path == currentPath) return
 
         val rawTitle = com.marsglorious.blacknote.data.titleFromFileName(fileNameFor(target.path))

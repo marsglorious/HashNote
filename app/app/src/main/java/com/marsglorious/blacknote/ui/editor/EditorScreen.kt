@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.marsglorious.blacknote.ui.theme.MdColors
+import com.marsglorious.blacknote.data.Note
 import com.marsglorious.blacknote.viewmodel.AppViewModel
 import com.marsglorious.blacknote.viewmodel.EditorMode
 import com.marsglorious.blacknote.viewmodel.HashtagSuggestion
@@ -174,6 +175,9 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
             var adjacentBody by remember { mutableStateOf("") }
             var adjacentParent by remember { mutableStateOf("") }
             var hasAdjacent by remember { mutableStateOf(false) }
+            // The exact adjacent note captured at drag time — commit navigates to THIS note,
+            // so the note that slid in is always the note we land on (no pool re-derivation).
+            var adjacentNote by remember { mutableStateOf<Note?>(null) }
 
             Box(
                 Modifier
@@ -189,13 +193,17 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                 if (isCommitting) {
                                     totalDrag = 0f
                                 } else {
+                                    // Commit only if past threshold AND we actually have the
+                                    // captured adjacent note in that direction (its existence is
+                                    // exactly what hasPrev/hasNext test).
+                                    val committed = adjacentNote
                                     val delta = swipeCommitDelta(
                                         totalDrag, swipeThresholdPx,
-                                        hasPrev = { viewModel.hasAdjacentNote(-1) },
-                                        hasNext = { viewModel.hasAdjacentNote(1) },
+                                        hasPrev = { dragDirection == -1 && committed != null },
+                                        hasNext = { dragDirection == 1 && committed != null },
                                     )
                                     totalDrag = 0f
-                                    if (delta != 0) {
+                                    if (delta != 0 && committed != null) {
                                         val targetX = if (delta < 0) screenWidthPx else -screenWidthPx
                                         isCommitting = true
                                         coroutineScope.launch {
@@ -204,20 +212,23 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                             // swipe mechanism can never wedge in the committing state.
                                             try {
                                                 offsetX.animateTo(targetX, tween(220, easing = FastOutSlowInEasing))
-                                                // navigateReader drains the prefetched body so the
-                                                // content switch is instant with no async read.
-                                                viewModel.navigateReader(delta)
+                                                // Navigate to the EXACT note that slid in — not a
+                                                // re-derived pool[idx+delta], which could differ if
+                                                // the enrich pass re-sorted the pool mid-slide.
+                                                viewModel.navigateReaderTo(committed)
                                                 offsetX.snapTo(0f)
                                             } finally {
                                                 isCommitting = false
                                                 dragDirection = 0
                                                 hasAdjacent = false
+                                                adjacentNote = null
                                             }
                                         }
                                     } else {
                                         // Cancel: snap both notes back
                                         dragDirection = 0
                                         hasAdjacent = false
+                                        adjacentNote = null
                                         coroutineScope.launch {
                                             offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
                                         }
@@ -229,6 +240,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                 if (!isCommitting) {
                                     dragDirection = 0
                                     hasAdjacent = false
+                                    adjacentNote = null
                                     coroutineScope.launch {
                                         offsetX.animateTo(0f, spring(stiffness = 380f, dampingRatio = 0.82f))
                                     }
@@ -252,6 +264,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                         dragDirection = dir
                                         val adj = viewModel.peekAdjacentNote(dir)
                                         hasAdjacent = adj != null
+                                        adjacentNote = adj
                                         if (adj != null) {
                                             adjacentTitle = adj.title
                                             adjacentBody = adj.preview  // instant placeholder
