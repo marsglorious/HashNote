@@ -24,3 +24,10 @@ crash.log
 
 # Generated at build time — do not commit
 app/app/src/main/assets/git_hash.txt
+
+# Scratch note files some unit tests write to the module dir via bare relative paths
+# (e.g. "p1", "n2", "g1"). Runtime test artifacts, never source.
+/app/app/p[0-9]*
+/app/app/n[0-9]*
+/app/app/g[0-9]*
+/app/app/j[0-9]*
