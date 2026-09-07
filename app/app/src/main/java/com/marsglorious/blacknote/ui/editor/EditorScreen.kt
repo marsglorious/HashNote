@@ -259,7 +259,9 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                                         hasAdjacent = adj != null
                                         adjacentNote = adj
                                         if (adj != null) {
-                                            adjacentTitle = adj.title
+                                            // Same title source as navigateReaderTo (file-name
+                                            // based) so the title doesn't switch on commit.
+                                            adjacentTitle = viewModel.readerTitle(adj.path)
                                             adjacentBody = adj.preview  // instant placeholder
                                             adjacentParent = adj.parent
                                             // Load the FULL body and swap it into the pane while

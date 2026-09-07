@@ -984,6 +984,18 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     }
 
     /**
+     * The title the reader shows for a note: file-name based (blank for the default
+     * "Untitled N" names). This is the SINGLE source of truth for the reader title so the
+     * sliding-in adjacent pane and the committed note always agree — otherwise the pane shows
+     * the content-derived Note.title (first heading/line) and then flips to the file-name
+     * title on commit, which reads as the title "switching" a beat after the swipe settles.
+     */
+    fun readerTitle(path: String): String {
+        val raw = com.marsglorious.blacknote.data.titleFromFileName(fileNameFor(path))
+        return if (isDefaultUntitled(raw)) "" else raw
+    }
+
+    /**
      * Navigate the reader to an EXACT note. The swipe UI captures the adjacent note at drag
      * time and commits to it here, rather than re-deriving pool[idx+delta] at commit — which
      * could pick a different note (or none) if the background enrich pass re-sorted the pool
@@ -994,8 +1006,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val currentPath = s.editingPath ?: return
         if (target.path == currentPath) return
 
-        val rawTitle = com.marsglorious.blacknote.data.titleFromFileName(fileNameFor(target.path))
-        val titleLine = if (isDefaultUntitled(rawTitle)) "" else rawTitle
+        val titleLine = readerTitle(target.path)
         val titleTfv = TextFieldValue(titleLine, TextRange(titleLine.length))
         // If the swipe prefetched the full body, use it synchronously so the note appears
         // complete the instant it settles — no preview→full flash. Otherwise fall back to
