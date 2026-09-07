@@ -16,6 +16,7 @@ import com.marsglorious.blacknote.data.sanitizeFileName
 import com.marsglorious.blacknote.data.searchNotes
 import com.marsglorious.blacknote.data.stableDisplayDesc
 import com.marsglorious.blacknote.data.titleFromFileName
+import com.marsglorious.blacknote.data.LengthTags
 import com.marsglorious.blacknote.ui.editor.RenderBlock
 import com.marsglorious.blacknote.ui.editor.splitIntoBlocks
 import com.marsglorious.blacknote.ui.editor.swipeCommitDelta
@@ -804,6 +805,53 @@ object SelfTest {
                 hasNext = { nextChecked = true; true })
             require(prevChecked) { "dragging right must check hasPrev" }
             require(!nextChecked) { "dragging right must not check hasNext" }
+        })
+
+        // ── Reserved shape/size tags ──────────────────────────────────────────
+
+        add(check("LengthTags: single short sentence → sentence/short") {
+            expect("sentence" to "short", LengthTags.classify("Buy milk."))
+        })
+
+        add(check("LengthTags: one line, multiple sentences → line") {
+            expect("line" to "short", LengthTags.classify("Buy milk. Get eggs. Call mum."))
+        })
+
+        add(check("LengthTags: multi-line → paragraph (regardless of sentence count)") {
+            expect("paragraph", LengthTags.classify("Line one here\nLine two here\nLine three")?.first)
+        })
+
+        add(check("LengthTags: over 200 words → long") {
+            val body = (1..250).joinToString(" ") { "w$it" } + "."
+            expect("long", LengthTags.classify(body)?.second)
+        })
+
+        add(check("LengthTags: empty / tag-only / frontmatter-only → null") {
+            require(LengthTags.classify("") == null) { "empty must be null" }
+            require(LengthTags.classify("#paragraph #short") == null) { "tag-only must be null" }
+        })
+
+        add(check("LengthTags: apply appends the correct pair") {
+            expect("Buy milk.\n\n#sentence #short", LengthTags.apply("Buy milk.", enabled = true))
+        })
+
+        add(check("LengthTags: apply is idempotent") {
+            val once = LengthTags.apply("Buy milk.", enabled = true)
+            expect(once, LengthTags.apply(once, enabled = true))
+        })
+
+        add(check("LengthTags: apply corrects stale/wrong tags") {
+            expect("Buy milk.\n\n#sentence #short", LengthTags.apply("Buy milk.\n\n#paragraph #long", enabled = true))
+        })
+
+        add(check("LengthTags: apply disabled strips reserved tags") {
+            expect("Buy milk.", LengthTags.apply("Buy milk.\n\n#sentence #short", enabled = false))
+        })
+
+        add(check("LengthTags: apply preserves non-reserved tags (#kotlin, rating)") {
+            val out = LengthTags.apply("Note body\n\n#kotlin #good", enabled = true)
+            require(out.contains("#kotlin")) { "must keep #kotlin: $out" }
+            require(out.contains("#good")) { "must keep #good: $out" }
         })
     }
 

@@ -94,6 +94,15 @@ fun SettingsScreen(viewModel: AppViewModel) {
             onCheckedChange = { viewModel.setShowHashtagScoreDetails(it) },
         )
 
+        Spacer(Modifier.height(12.dp))
+
+        SettingsToggle(
+            title = "Auto shape tags",
+            subtitle = "Automatically tag each note by shape (#sentence/#line/#paragraph) and size (#short/#long). Hidden from the hashtag list.",
+            checked = state.reservedLengthTagsEnabled,
+            onCheckedChange = { viewModel.setReservedLengthTags(it) },
+        )
+
         Spacer(Modifier.weight(1f))
         val gitHash = remember {
             try { context.assets.open("git_hash.txt").bufferedReader().readText().trim() }

@@ -876,6 +876,9 @@ internal fun TagRow(
     folderColor: androidx.compose.ui.graphics.Color? = null,
     onTagClick: (String) -> Unit = {},
 ) {
+    // Reserved shape tags (#sentence/#line/#paragraph/#short/#long) are auto-maintained and
+    // hidden from the user-facing chip list.
+    val userTags = tags.filter { it.lowercase() !in com.marsglorious.blacknote.data.LengthTags.RESERVED }
     androidx.compose.foundation.layout.FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -885,12 +888,12 @@ internal fun TagRow(
             HashtagChip(virtualFolderTag, folderColor, fontSize = 10.sp) { onTagClick(virtualFolderTag) }
         }
         // Show up to 4 tags; "+N" chip if more
-        val visible = tags.take(4)
+        val visible = userTags.take(4)
         for (tag in visible) {
             HashtagChip(tag, MdColors.hashtagColor(tag), fontSize = 10.sp) { onTagClick(tag) }
         }
-        if (tags.size > visible.size) {
-            val more = tags.size - visible.size
+        if (userTags.size > visible.size) {
+            val more = userTags.size - visible.size
             Box(
                 Modifier
                     .clip(RoundedCornerShape(7.dp))

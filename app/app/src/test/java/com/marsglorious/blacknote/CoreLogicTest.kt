@@ -1,5 +1,6 @@
 package com.marsglorious.blacknote
 
+import com.marsglorious.blacknote.data.LengthTags
 import com.marsglorious.blacknote.data.NoteMeta
 import com.marsglorious.blacknote.data.SearchIndex
 import com.marsglorious.blacknote.data.extractMeta
@@ -174,5 +175,79 @@ class CoreLogicTest {
             hasNext = { nextChecked = true; true })
         assertTrue("dragging right must check hasPrev", prevChecked)
         assertFalse("dragging right must not check hasNext", nextChecked)
+    }
+
+    // ── LengthTags: reserved shape/size classification ─────────────────────
+
+    @Test
+    fun lengthTags_singleShortSentence_isSentenceShort() {
+        assertEquals("sentence" to "short", LengthTags.classify("Buy milk."))
+    }
+
+    @Test
+    fun lengthTags_oneLineMultipleSentences_isLine() {
+        assertEquals("line" to "short", LengthTags.classify("Buy milk. Get eggs. Call mum."))
+    }
+
+    @Test
+    fun lengthTags_multiLine_isParagraph() {
+        val body = "First line here.\nSecond line here.\nThird line here."
+        assertEquals("paragraph" to "short", LengthTags.classify(body))
+    }
+
+    @Test
+    fun lengthTags_userExample_threeLineParagraphFortyWords_isParagraphShort() {
+        val body = (1..40).joinToString(" ") { "word$it" } + "."
+        // put it on 3 lines
+        val threeLines = body.replaceFirst("word14", "word14\n").replaceFirst("word28", "word28\n")
+        assertEquals("paragraph" to "short", LengthTags.classify(threeLines))
+    }
+
+    @Test
+    fun lengthTags_over200Words_isLong() {
+        val body = (1..250).joinToString(" ") { "w$it" } + "."
+        assertEquals("long", LengthTags.classify(body)?.second)
+    }
+
+    @Test
+    fun lengthTags_emptyOrTagOnly_isNull() {
+        assertNull(LengthTags.classify(""))
+        assertNull(LengthTags.classify("#paragraph #short"))
+        assertNull(LengthTags.classify("---\ntitle: X\n---\n"))
+    }
+
+    @Test
+    fun lengthTags_apply_addsCorrectPairAtBottom() {
+        val out = LengthTags.apply("Buy milk.", enabled = true)
+        assertEquals("Buy milk.\n\n#sentence #short", out)
+    }
+
+    @Test
+    fun lengthTags_apply_isIdempotent() {
+        val once = LengthTags.apply("Buy milk.", enabled = true)
+        val twice = LengthTags.apply(once, enabled = true)
+        assertEquals(once, twice)
+    }
+
+    @Test
+    fun lengthTags_apply_correctsWrongTags() {
+        // Body carries stale wrong tags; apply strips them and writes the right pair.
+        val stale = "Buy milk.\n\n#paragraph #long"
+        assertEquals("Buy milk.\n\n#sentence #short", LengthTags.apply(stale, enabled = true))
+    }
+
+    @Test
+    fun lengthTags_apply_disabledStripsAll() {
+        val out = LengthTags.apply("Buy milk.\n\n#sentence #short", enabled = false)
+        assertEquals("Buy milk.", out)
+    }
+
+    @Test
+    fun lengthTags_apply_preservesNonReservedTags() {
+        val body = "Note body\n\n#kotlin #good"
+        val out = LengthTags.apply(body, enabled = true)
+        assertTrue("keeps user tag", out.contains("#kotlin"))
+        assertTrue("keeps rating tag", out.contains("#good"))
+        assertTrue("adds shape tag", out.contains("#sentence") || out.contains("#line") || out.contains("#paragraph"))
     }
 }

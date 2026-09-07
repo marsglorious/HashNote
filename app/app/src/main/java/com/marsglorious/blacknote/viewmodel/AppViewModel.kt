@@ -17,6 +17,7 @@ import com.marsglorious.blacknote.data.TreeSnapshot
 import com.marsglorious.blacknote.data.extractMeta
 import com.marsglorious.blacknote.data.stableDisplayDesc
 import com.marsglorious.blacknote.data.FormatKind
+import com.marsglorious.blacknote.data.LengthTags
 import com.marsglorious.blacknote.data.NoteRating
 import com.marsglorious.blacknote.data.applyRatingToBody
 import kotlinx.coroutines.Dispatchers
@@ -179,6 +180,8 @@ data class UiState(
     val readerContext: String? = null,
     /** Paths of notes visited via wiki-link clicks, oldest first; back pops this stack. */
     val wikiLinkBackStack: List<String> = emptyList(),
+    /** When true, auto-maintain reserved shape tags (#sentence/#line/#paragraph + #short/#long). */
+    val reservedLengthTagsEnabled: Boolean = true,
 )
 
 sealed class FolderPickerTask {
@@ -202,6 +205,8 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     private var enrichJob: Job? = null
     private var searchJob: Job? = null
     private var quoteTagScanDone = false
+    private var reservedTagScanDone = false
+    private var startedUp = false
     // URIs the user has explicitly removed (deleted or moved) but the SAF walk may
     // still surface for a short while due to provider listing cache. mergeSnapshot
     // suppresses these so the deleted/moved note doesn't get resurrected into the UI.
@@ -232,6 +237,9 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
 
     fun bootstrap(@Suppress("UNUSED_PARAMETER") ctx: Context) {
         com.marsglorious.blacknote.OrderDebugLogger.startRun(app)
+        // Gates the once-per-launch reserved-tag pass to real app startup, so unit tests that
+        // drive refreshTree() directly don't trigger its DataStore/file I/O.
+        startedUp = true
         viewModelScope.launch {
             loadPersistedUiPrefs()
             val folderPath = repo.fs.getFolderPath()
@@ -370,14 +378,28 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             ?: emptySet()
         val showLocation = repo.fs.getPref(PREF_SHOW_LOCATION) != "false"
         val showHashtagDetails = repo.fs.getPref(PREF_HASHTAG_SCORE_DETAILS) == "true"
+        val reservedTags = repo.fs.getPref(PREF_RESERVED_TAGS) != "false"  // default on
         _ui.update { it.copy(sortMode = sort, listMode = listMode, expandedFolders = expanded,
             pinned = pinned, showFileLocation = showLocation,
-            showHashtagScoreDetails = showHashtagDetails) }
+            showHashtagScoreDetails = showHashtagDetails,
+            reservedLengthTagsEnabled = reservedTags) }
     }
 
     fun setShowFileLocation(show: Boolean) {
         _ui.update { it.copy(showFileLocation = show) }
         viewModelScope.launch { repo.fs.setPref(PREF_SHOW_LOCATION, show.toString()) }
+    }
+
+    fun setReservedLengthTags(enabled: Boolean) {
+        _ui.update { it.copy(reservedLengthTagsEnabled = enabled) }
+        viewModelScope.launch {
+            repo.fs.setPref(PREF_RESERVED_TAGS, enabled.toString())
+            // Re-run the whole-tree pass: add/correct tags when turning on, strip them when off.
+            // Clear the version stamp so the pass isn't skipped as "already processed".
+            repo.fs.setPref(PREF_RESERVED_TAGS_VERSION, "")
+            reservedTagScanDone = false
+            processReservedLengthTags(enabled)
+        }
     }
 
     fun setShowHashtagScoreDetails(show: Boolean) {
@@ -434,6 +456,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 }
                 scheduleEnrich()
                 scanAndPatchQuoteTags()
+                maybeProcessReservedLengthTags()
             } catch (t: kotlinx.coroutines.CancellationException) {
                 // Refresh was superseded by a newer one — not an error, don't log it.
                 throw t
@@ -526,6 +549,51 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
                 s.copy(
                     tree = s.tree.copy(notes = newNotes),
                     visibleNotes = ordered,
+                )
+            }
+        }
+    }
+
+    /** Run the reserved-tag pass once per session, but only if the version stamp is stale. */
+    private fun maybeProcessReservedLengthTags() {
+        if (!startedUp || reservedTagScanDone) return
+        viewModelScope.launch {
+            val enabled = _ui.value.reservedLengthTagsEnabled
+            val stamp = repo.fs.getPref(PREF_RESERVED_TAGS_VERSION)
+            val target = if (enabled) RESERVED_TAGS_VERSION else "off"
+            if (stamp == target) { reservedTagScanDone = true; return@launch }
+            processReservedLengthTags(enabled)
+        }
+    }
+
+    /**
+     * Startup pass that brings every note's reserved shape tags in line with [enabled]: adds or
+     * corrects #sentence/#line/#paragraph + #short/#long, or strips them when off. Runs once per
+     * session, and only when the persisted version stamp is stale — that stamp is the "processed"
+     * flag, bumped by [RESERVED_TAGS_VERSION] when the classification changes. Notes that already
+     * carry the right tags aren't rewritten (LengthTags.apply is a no-op on them).
+     */
+    private fun processReservedLengthTags(enabled: Boolean) {
+        if (reservedTagScanDone) return
+        reservedTagScanDone = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val patched = mutableListOf<Note>()
+            for (note in _ui.value.tree.notes) {
+                val body = repo.read(note.path) ?: continue
+                val newBody = LengthTags.apply(body, enabled)
+                if (newBody == body) continue
+                repo.write(note.path, note.parent, newBody, note.createdMillis)
+                patched.add(note)
+            }
+            repo.fs.setPref(PREF_RESERVED_TAGS_VERSION, if (enabled) RESERVED_TAGS_VERSION else "off")
+            if (patched.isEmpty()) return@launch
+            val enriched = HashMap<String, Note>()
+            for (note in patched) enriched[note.path] = repo.enrichOne(note) ?: continue
+            _ui.update { s ->
+                val newNotes = s.tree.notes.map { n -> enriched[n.path] ?: n }
+                s.copy(
+                    tree = s.tree.copy(notes = newNotes),
+                    visibleNotes = orderedVisible(newNotes, s, s.tree.folders),
                 )
             }
         }
@@ -941,8 +1009,6 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         return readerPool.getOrNull(idx + delta)
     }
 
-    fun hasAdjacentNote(delta: Int): Boolean = peekAdjacentNote(delta) != null
-
     /** (pageNum, pageTotal) within the frozen reader pool; (0,0) when not in a hashtag context. */
     fun readerPageInfo(): Pair<Int, Int> {
         val currentPath = _ui.value.editingPath ?: return 0 to 0
@@ -952,35 +1018,17 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         return if (idx < 0) 0 to 0 else (idx + 1) to readerPool.size
     }
 
-    // Body content prefetched while the user is mid-drag, keyed by note path.
-    // navigateReader drains this cache first so no async read is needed post-animation.
+    // Full bodies read while the user is mid-drag, keyed by note path, so the incoming pane
+    // shows complete content as it slides in and navigateReaderTo can commit with no async read.
     private val prefetchCache = java.util.concurrent.ConcurrentHashMap<String, String>(4)
 
-    fun prefetchNote(path: String) {
-        if (prefetchCache.containsKey(path)) return
-        if (prefetchCache.size >= 4) prefetchCache.clear()
-        viewModelScope.launch(Dispatchers.IO) {
-            val body = repo.read(path) ?: return@launch
-            prefetchCache[path] = body
-        }
-    }
-
-    /**
-     * Read the full body of an adjacent note for the swipe pane, populating the prefetch
-     * cache so the subsequent navigateReader is instant. Returns the full text (not the
-     * truncated preview) so the incoming note shows complete content while it slides in.
-     */
+    /** Read the full body of the adjacent swipe note, caching it for the imminent commit. */
     suspend fun bodyForSwipe(path: String): String? {
         prefetchCache[path]?.let { return it }
         if (prefetchCache.size >= 4) prefetchCache.clear()
         val body = repo.read(path) ?: return null
         prefetchCache[path] = body
         return body
-    }
-
-    fun navigateReader(delta: Int) {
-        val target = peekAdjacentNote(delta) ?: return
-        navigateReaderTo(target)
     }
 
     /**
@@ -1066,12 +1114,19 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         // on disk in one write and appear immediately in the list — not during editing.
         val existingTags = HASHTAG_REGEX.findAll(bodyText).map { it.groupValues[1].lowercase() }.toHashSet()
         val missingQuoteTags = detectQuoteTags(bodyText).filter { it.lowercase() !in existingTags }
-        val finalBodyText = if (missingQuoteTags.isNotEmpty()) {
+        val withQuoteTags = if (missingQuoteTags.isNotEmpty()) {
             val trimmed = bodyText.trimEnd()
             val suffix = missingQuoteTags.joinToString(" ") { "#$it" }
             if (trimmed.substringAfterLast('\n').trimStart().startsWith("#")) "$trimmed $suffix "
             else "$trimmed\n\n$suffix "
         } else bodyText
+        // Refresh the reserved shape tags — but ONLY when the user actually edited the body.
+        // The startup pass tags every note, so opening and closing an unchanged note must still
+        // be a no-op (writing would bump its mtime and reorder the list just from viewing).
+        val userEditedBody = withQuoteTags != openedNoteBody
+        val finalBodyText = if (userEditedBody)
+            LengthTags.apply(withQuoteTags, _ui.value.reservedLengthTagsEnabled)
+        else withQuoteTags
 
         val bodyChanged = finalBodyText != openedNoteBody
         val titleChanged = titleText != openedNoteTitle
@@ -1628,7 +1683,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         val now = System.currentTimeMillis()
 
         return agg.entries
-            .filter { it.key !in excludeTags }
+            .filter { it.key !in excludeTags && it.key !in LengthTags.RESERVED }
             .map { (key, a) ->
                 val tagWords = key.split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
                 val tagStemSet = (listOf(key) + tagWords).map { stem(it) }.toHashSet()
@@ -1812,6 +1867,10 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
         const val PREF_PINNED = "ui_pinned_paths"
         const val PREF_SHOW_LOCATION = "ui_show_file_location"
         const val PREF_HASHTAG_SCORE_DETAILS = "ui_hashtag_score_details"
+        const val PREF_RESERVED_TAGS = "ui_reserved_length_tags"
+        // Bump when the classification changes so the startup pass re-tags every note.
+        const val PREF_RESERVED_TAGS_VERSION = "reserved_length_tags_version"
+        const val RESERVED_TAGS_VERSION = "1"
 
         /**
          * Lightweight suffix-stripping stemmer. Not a full Porter stemmer — just the most
