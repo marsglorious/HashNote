@@ -35,7 +35,7 @@ cd /home/mars/BlackNote/app
 
 The release APK is `app/app/build/outputs/apk/release/app-release.apk`.
 
-JVM unit tests are the gate. Paparazzi snapshots cover the main screens and do not need an emulator. There is no `/dev/kvm` on this machine. Instrumented emulator suites were removed.
+JVM unit tests are the gate. See [`TESTING.md`](TESTING.md) for the Robolectric real-stack tests, the `@KnownBug` marker, Paparazzi, and the on-phone **HashNote Test** app (`./gradlew assembleSelftest`). Paparazzi snapshots cover the main screens and do not need an emulator. There is no `/dev/kvm` on this machine. Instrumented emulator suites were removed.
 
 `recordPaparazziDebug` rewrites goldens under `app/app/src/test/snapshots/`.
 
