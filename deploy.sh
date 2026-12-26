@@ -3,7 +3,7 @@ set -euo pipefail
 
 GRADLE=app/app/build.gradle.kts
 DEST=/var/www/d
-export JAVA_HOME=/nix/store/q6zvjlnhypm88y989l8fq0hjqrz9agda-openjdk-17.0.20+2/lib/openjdk
+export JAVA_HOME="${JAVA_HOME:-$(ls -d /nix/store/*openjdk-headless-21*/lib/openjdk | head -1)}"
 
 # ── 1. Bump versionCode ──────────────────────────────────────────────────────
 current_code=$(grep -oP 'versionCode = \K[0-9]+' "$GRADLE")
@@ -22,11 +22,11 @@ cd ..
 git add "$GRADLE"
 git commit -m "Release versionCode $new_code ($current_name)
 
-Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>"
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 # ── 4. Deploy ────────────────────────────────────────────────────────────────
 hash=$(git rev-parse --short HEAD)
-apk="blacknote-${current_name}-${hash}.apk"
+apk="hashnote-${current_name}-${hash}.apk"
 src="app/app/build/outputs/apk/release/app-release.apk"
 
 # Keep the previous APK as .prev.apk before overwriting
@@ -37,12 +37,12 @@ fi
 cp "$src" "$DEST/$apk"
 # Stable name plus the versioned snapshot. /downloads/ 301s to the /d/ index,
 # so the URL the updater accepts is https://georealms.net/d/.
-if [[ -f "$DEST/blacknote.apk" ]]; then
-    cp -f "$DEST/blacknote.apk" "$DEST/blacknote.prev.apk"
+if [[ -f "$DEST/hashnote.apk" ]]; then
+    cp -f "$DEST/hashnote.apk" "$DEST/hashnote.prev.apk"
 fi
-cp "$src" "$DEST/blacknote.apk"
+cp "$src" "$DEST/hashnote.apk"
 printf '{"version":"%s","versionCode":%d,"url":"https://georealms.net/d/%s"}\n' \
-  "$current_name" "$new_code" "$apk" > "$DEST/latest.json"
+  "$current_name" "$new_code" "$apk" > "$DEST/hashnote-latest.json"
 
 echo "Deployed $apk (versionCode $new_code)"
-cat "$DEST/latest.json"
+cat "$DEST/hashnote-latest.json"

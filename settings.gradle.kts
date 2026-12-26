@@ -12,6 +12,6 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "BlackNote"
+rootProject.name = "HashNote"
 include(":app")
 project(":app").projectDir = file("app/app")

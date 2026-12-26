@@ -11,15 +11,15 @@ plugins {
 val keystorePropsFile = rootProject.file("keystore.properties")
 
 android {
-    namespace = "com.marsglorious.blacknote"
+    namespace = "com.marsglorious.hashnote"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.marsglorious.blacknote"
+        applicationId = "com.marsglorious.hashnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 102
-        versionName = "1.15.1"
+        versionCode = 103
+        versionName = "1.16.0"
         vectorDrawables { useSupportLibrary = true }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

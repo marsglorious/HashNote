@@ -1,4 +1,4 @@
-# BlackNote — design overview
+# HashNote — design overview
 
 Dark-themed Android Markdown notes. Jetpack Compose, one activity, Kotlin only. Files stay in a folder the user chooses. No account, no sync, no Rust.
 
@@ -7,10 +7,10 @@ Current version is `versionName` in `app/app/build.gradle.kts`. Operations: [`HA
 ## Layout
 
 ```
-BlackNote/
+HashNote/
 ├── app/                         Gradle project. Build from here.
 │   └── app/                     Android module
-│       └── src/main/java/com/marsglorious/blacknote/
+│       └── src/main/java/com/marsglorious/hashnote/
 │           ├── MainActivity.kt          screen router
 │           ├── App.kt                   Application, opens SearchIndex
 │           ├── CrashReporter.kt         private crash log
@@ -32,13 +32,13 @@ BlackNote/
 
 ## Data flow
 
-Prefs and the notes-folder path live in DataStore. The corpus is `.md` / `.txt` under that folder, with `Trash/` and `attachments/`. `filesDir/notes.db` is a startup cache and body search index. It is not FTS. The list title is the filename. Search stores that same title.
+Prefs and the notes-folder path live in DataStore. The corpus is `.md` / `.txt` under that folder, with `Trash/` and `attachments/`. `filesDir/hashnote.db` is a startup cache and body search index. It is not FTS. The list title is the filename. Search stores that same title.
 
-Launch loads the cache, walks the directory, then enriches previews in batches. Quote-tag and shape-tag passes rewrite a file only when the text would actually change, under the repository write lock, and they skip the note that is open. The editor autosaves the body 500 ms after a change, on that same lock.
+Launch loads the cache, walks the directory, then enriches previews in batches. The first launch on a folder stops there and writes no note. On later launches, quote-tag and shape-tag passes rewrite a file only when the text would actually change, under the repository write lock, and they skip the note that is open. The editor autosaves the body 500 ms after a change, on that same lock.
 
 ## Updater
 
-`checkForUpdate` GETs `https://georealms.net/d/latest.json` with timeouts and without following redirects. The APK URL must pass `UpdateUrls.isAllowedApkUrl`. Release builds are signed with the HashNote upload key, not the Android debug key.
+`checkForUpdate` GETs `https://georealms.net/d/hashnote-latest.json` with timeouts and without following redirects. The APK URL must pass `UpdateUrls.isAllowedApkUrl`. Release builds are signed with the HashNote upload key, not the Android debug key.
 
 ## What was removed
 

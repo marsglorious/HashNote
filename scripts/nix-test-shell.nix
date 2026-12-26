@@ -1,4 +1,4 @@
-# Nix dev shell for running BlackNote unit + instrumented tests when /opt/android-sdk
+# Nix dev shell for running HashNote unit + instrumented tests when /opt/android-sdk
 # is not present. Usage:
 #   nix-shell scripts/nix-test-shell.nix --run "cd app && gradle :app:testDebugUnitTest"
 { pkgs ? import <nixpkgs> { config.allowUnfree = true; } }:
@@ -22,7 +22,7 @@ let
   jdk = pkgs.jdk17;
 in
 pkgs.mkShell {
-  name = "blacknote-tests";
+  name = "hashnote-tests";
   packages = [
     jdk
     pkgs.gradle
@@ -35,7 +35,7 @@ pkgs.mkShell {
   LC_ALL = "C.UTF-8";
   shellHook = ''
     NIX_SDK="${nixSdkPath}"
-    WRITABLE_SDK="''${BLACKNOTE_SDK:-$HOME/.cache/blacknote-android-sdk}"
+    WRITABLE_SDK="''${HASHNOTE_SDK:-$HOME/.cache/hashnote-android-sdk}"
     if [ ! -f "$WRITABLE_SDK/.initialized" ]; then
       echo "Seeding writable Android SDK at $WRITABLE_SDK"
       mkdir -p "$WRITABLE_SDK"
@@ -46,7 +46,7 @@ pkgs.mkShell {
     export ANDROID_HOME="$WRITABLE_SDK"
     export ANDROID_SDK_ROOT="$WRITABLE_SDK"
     export PATH="$WRITABLE_SDK/platform-tools:$WRITABLE_SDK/emulator:$PATH"
-    echo "BlackNote test shell"
+    echo "HashNote test shell"
     echo "  JAVA_HOME=$JAVA_HOME"
     echo "  ANDROID_HOME=$ANDROID_HOME"
     mkdir -p "$(pwd)/app"

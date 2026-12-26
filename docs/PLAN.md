@@ -1,8 +1,8 @@
-# BlackNote — Final Build Plan
+# HashNote — Final Build Plan
 
 > **Historical document.** This was the initial design plan. The Rust/UniFFI core it describes was removed. The shipping app is Kotlin and Jetpack Compose. For the current architecture see [`OVERVIEW.md`](OVERVIEW.md). For build and publish see [`HANDOVER.md`](HANDOVER.md). Current version is `versionName` in `app/app/build.gradle.kts` (1.15.1).
 
-The notes below are the original plan, kept so the early decisions stay readable. Do not follow the Rust, UniFFI, `/root/BlackNote`, or `TestSafStore` steps.
+The notes below are the original plan, kept so the early decisions stay readable. Do not follow the Rust, UniFFI, the `/root` checkout, or `TestSafStore` steps.
 
 ---
 
@@ -30,7 +30,7 @@ The original plan is solid. Confirmed choices:
 ## 2. Project Structure
 
 ```
-/root/BlackNote/
+HashNote/
 ├── docs/
 │   ├── PLAN.md                     ← this file
 │   └── BUILD.md                    ← build instructions
@@ -55,8 +55,8 @@ The original plan is solid. Confirmed choices:
         ├── proguard-rules.pro
         └── src/main/
             ├── AndroidManifest.xml
-            ├── jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libblacknote.so
-            ├── java/com/marsglorious/blacknote/
+            ├── jniLibs/{arm64-v8a,armeabi-v7a,x86_64}/libhashnote.so
+            ├── java/com/marsglorious/hashnote/
             │   ├── App.kt
             │   ├── MainActivity.kt
             │   ├── ui/
@@ -73,7 +73,7 @@ The original plan is solid. Confirmed choices:
             │   ├── viewmodel/
             │   │   ├── NoteListViewModel.kt
             │   │   └── EditorViewModel.kt
-            │   └── ffi/uniffi/blacknote/  (generated Kotlin bindings)
+            │   └── ffi/uniffi/hashnote/  (generated Kotlin bindings)
             └── res/
                 ├── drawable/ (icons matching screenshots)
                 ├── values/{strings.xml,themes.xml}
@@ -191,7 +191,7 @@ Undo/Redo: in-memory stack of `TextFieldValue` snapshots (bounded 100). Toolbar 
 `app/build.gradle.kts` essentials:
 ```kotlin
 android {
-    namespace = "com.marsglorious.blacknote"
+    namespace = "com.marsglorious.hashnote"
     compileSdk = 35
     defaultConfig { minSdk = 26; targetSdk = 35; versionCode = 1; versionName = "1.0.0" }
     buildFeatures { compose = true }
@@ -225,14 +225,14 @@ cargo install cargo-ndk uniffi-bindgen-cli
 cd rust-core
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/app/src/main/jniLibs build --release
 uniffi-bindgen-cli generate src/lib.rs --language kotlin \
-  --out-dir ../app/app/src/main/java/com/marsglorious/blacknote/ffi
+  --out-dir ../app/app/src/main/java/com/marsglorious/hashnote/ffi
 
 # Build APK
 cd ../app
 ./gradlew :app:assembleRelease
 
 # Publish to Nginx downloads
-/root/BlackNote/scripts/final_export
+scripts/final_export
 ```
 
 ---
@@ -243,10 +243,10 @@ cd ../app
 
 It:
 1. Locates the freshest signed APK under `app/app/build/outputs/apk/`.
-2. Copies it to `/var/www/downloads/blacknote.apk` (atomic via `mv` from a tempfile in the same filesystem).
-3. Also writes a versioned snapshot `/var/www/downloads/blacknote-<versionName>-<gitsha>.apk` for rollback.
+2. Copies it to `/var/www/downloads/hashnote.apk` (atomic via `mv` from a tempfile in the same filesystem).
+3. Also writes a versioned snapshot `/var/www/downloads/hashnote-<versionName>-<gitsha>.apk` for rollback.
 4. Sets permissions `0644`.
-5. Prints the install URL (`https://<host>/downloads/blacknote.apk`).
+5. Prints the install URL (`https://<host>/downloads/hashnote.apk`).
 6. Exits non-zero with a clear message on any failure (no silent partial publish).
 
 This mirrors the established pattern from `MarsLegislationParser` (every rebuild publishes to `/var/www/downloads/`).
@@ -263,7 +263,7 @@ This mirrors the established pattern from `MarsLegislationParser` (every rebuild
 - [ ] Search returns results <50 ms for 1k notes via Rust FTS5.
 - [ ] Cold start <500 ms on a Pixel 6.
 - [ ] APK installs on Android 8.0 (minSdk 26) and Android 15.
-- [ ] `final_export` copies the APK to `/var/www/downloads/blacknote.apk`.
+- [ ] `final_export` copies the APK to `/var/www/downloads/hashnote.apk`.
 
 ---
 
