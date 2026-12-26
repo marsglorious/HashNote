@@ -73,6 +73,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      # Only when something failed: list each failing test with its message as an error on the
+      # run's summary page, so the reason is visible at a glance.
+      - name: List failing tests
+        if: failure()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          for path in glob.glob("app/build/test-results/testDebugUnitTest/*.xml"):
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  for bad in list(case.findall("failure")) + list(case.findall("error")):
+                      msg = (bad.get("message") or "").splitlines()[0][:300] if bad.get("message") else ""
+                      print(f"::error title={case.get('classname')}.{case.get('name')}::{msg}")
+          EOF
+
       # Only when something failed: upload the test reports and the screenshot differences,
       # so the reason can be read without rerunning anything.
       - name: Upload test reports

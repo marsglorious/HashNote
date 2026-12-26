@@ -99,6 +99,12 @@ android {
 
 tasks.register("prepareKotlinBuildScriptModel") {}
 
+// Unit tests and Paparazzi screenshots always run in UTC, so note dates render the same on
+// every machine (the server, a laptop, GitHub Actions) and the saved images stay valid.
+tasks.withType<Test>().configureEach {
+    systemProperty("user.timezone", "UTC")
+}
+
 // Release and selftest APKs must be signed with the release key. Fail early, never fall back
 // to an unsigned or debug-signed APK.
 val requireReleaseKey = tasks.register("requireReleaseKey") {
