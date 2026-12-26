@@ -126,28 +126,40 @@ internal fun ConfirmDialog(
     onDismiss: () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(MdColors.Surface)
-                .padding(20.dp)
-        ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = MdColors.OnSurface)
-            Spacer(Modifier.height(8.dp))
-            Text(message, style = MaterialTheme.typography.bodyMedium, color = MdColors.OnSurfaceDim)
-            Spacer(Modifier.height(16.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onDismiss) { Text("Cancel", color = MdColors.OnSurfaceDim) }
-                Spacer(Modifier.width(8.dp))
-                Button(
-                    onClick = onConfirm,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MdColors.DangerBg, contentColor = MdColors.DangerFg,
-                    ),
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text(confirmLabel) }
-            }
+        ConfirmDialogContent(title, message, confirmLabel, onConfirm, onDismiss)
+    }
+}
+
+/** The dialog's card, separate from its window so screenshot tests can draw it. */
+@Composable
+internal fun ConfirmDialogContent(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(MdColors.Surface)
+            .padding(20.dp)
+    ) {
+        Text(title, style = MaterialTheme.typography.titleMedium, color = MdColors.OnSurface)
+        Spacer(Modifier.height(8.dp))
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = MdColors.OnSurfaceDim)
+        Spacer(Modifier.height(16.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+            TextButton(onClick = onDismiss) { Text("Cancel", color = MdColors.OnSurfaceDim) }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MdColors.DangerBg, contentColor = MdColors.DangerFg,
+                ),
+                shape = RoundedCornerShape(10.dp),
+            ) { Text(confirmLabel) }
         }
     }
 }

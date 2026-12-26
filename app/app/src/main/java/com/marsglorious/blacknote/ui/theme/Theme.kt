@@ -38,7 +38,8 @@ fun BlackNoteTheme(
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as Activity).window
+            // Not an Activity in screenshot tests (layoutlib); nothing to colour there.
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
             window.statusBarColor = MdColors.Background.toArgb()
             window.navigationBarColor = MdColors.Background.toArgb()
             WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = false
