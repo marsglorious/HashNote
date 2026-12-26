@@ -118,6 +118,9 @@ class SelfTestSandbox private constructor(
         }
     }
 
+    /** Re-run the guard on this sandbox; null when it is still safe. */
+    fun recheck(): String? = SelfTestGuard.refusal(dir, allowedBases, protectedPaths)
+
     /** Every file and folder in the sandbox was created by this run; delete them all. */
     fun destroy(): Boolean {
         if (SelfTestGuard.refusal(dir, allowedBases, protectedPaths) != null) return false
@@ -149,4 +152,14 @@ open class SandboxFileStore(ctx: Context, private val folder: String) : FileStor
     override suspend fun setPref(name: String, value: String) { prefs[name] = value }
     fun prefsSnapshot(): Map<String, String> = HashMap(prefs)
     fun restorePrefs(from: Map<String, String>) { prefs.clear(); prefs.putAll(from) }
+}
+
+/** SandboxFileStore that counts note-file writes, so tests can catch needless rewrites. */
+class CountingSandboxFileStore(ctx: Context, folder: String) : SandboxFileStore(ctx, folder) {
+    val writes = java.util.concurrent.atomic.AtomicInteger()
+    override fun writeText(path: String, text: String): Boolean {
+        writes.incrementAndGet()
+        return super.writeText(path, text)
+    }
+    fun resetCounts() { writes.set(0) }
 }

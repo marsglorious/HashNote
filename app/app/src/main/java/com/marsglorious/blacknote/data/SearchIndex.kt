@@ -161,6 +161,10 @@ class SearchIndex(dbPath: String) {
         db.delete("notes", "path NOT IN (SELECT path FROM keep)", null)
     }
 
+    /** Close the connection (tests and the self-test app open many short-lived indexes). */
+    @Synchronized
+    fun close() { db.close() }
+
     // Column order: path, parent, title, preview, modified, created, tags, label
     private fun readMeta(c: Cursor) = NoteMeta(
         path = c.getString(0) ?: "",

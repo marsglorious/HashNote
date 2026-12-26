@@ -755,6 +755,12 @@ class AppViewModel(
         viewModelScope.launch { repo.fs.setPref(PREF_PINNED, snapshot) }
     }
 
+    /** Test seam: the last search that finished (results applied), so tests can wait for it. */
+    data class SearchDone(val seq: Long, val query: String)
+    private val _searchDone = MutableStateFlow(SearchDone(0, ""))
+    val searchDone: StateFlow<SearchDone> = _searchDone.asStateFlow()
+    private fun markSearchDone(q: String) = _searchDone.update { SearchDone(it.seq + 1, q) }
+
     fun setQuery(q: String) {
         // Field update must be synchronous — see HANDOVER gotcha 8 (IME desync).
         _ui.update { it.copy(query = q) }
@@ -768,6 +774,7 @@ class AppViewModel(
                         searchHighlights = emptyMap(),
                     )
                 }
+                markSearchDone(q)
                 return@launch
             }
             // Debounce: coalesce rapid keystrokes so the filter runs once typing settles
@@ -802,6 +809,7 @@ class AppViewModel(
                 if (s.query != q) return@update s
                 s.copy(visibleNotes = ordered, searchHighlights = highlights)
             }
+            markSearchDone(q)
         }
     }
 

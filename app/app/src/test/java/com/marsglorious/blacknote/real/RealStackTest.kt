@@ -30,7 +30,6 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 import java.io.File
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Base class for tests that run the REAL stack: real files in a temp folder, the real SQLite
@@ -180,15 +179,6 @@ abstract class RealStackTest {
     }
 }
 
-/** SandboxFileStore that counts note-file writes, so tests can catch needless rewrites. */
-class CountingFileStore(ctx: Context, folder: String) : SandboxFileStore(ctx, folder) {
-    val writes = AtomicInteger()
-    val writtenPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
-    override fun writeText(path: String, text: String): Boolean {
-        writes.incrementAndGet(); writtenPaths += path
-        return super.writeText(path, text)
-    }
-    fun resetCounts() { writes.set(0); writtenPaths.clear() }
-}
+typealias CountingFileStore = com.marsglorious.blacknote.selftest.CountingSandboxFileStore
 
 internal fun assertPresent(msg: String, value: Any?) = assertNotNull(msg, value)
