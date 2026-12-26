@@ -31,7 +31,6 @@ import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.MoveToInbox
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
@@ -144,7 +143,6 @@ fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: (
                     onOpenSettings = { viewModel.openSettings() },
                     onNewFolder = { viewModel.openNewFolderDialog() },
                     onRefresh = { viewModel.refreshTree() },
-                    onRunTests = { viewModel.runSelfTests() },
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -176,61 +174,7 @@ fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: (
             modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
         ) { Icon(Icons.Outlined.Add, contentDescription = "New note") }
 
-        state.selfTestResults?.let { results ->
-            SelfTestDialog(results = results, onDismiss = { viewModel.dismissSelfTests() })
-        }
     }
-}
-
-@Composable
-private fun SelfTestDialog(
-    results: List<com.marsglorious.blacknote.selftest.SelfTestResult>,
-    onDismiss: () -> Unit,
-) {
-    val passed = results.count { it.passed }
-    val allPassed = passed == results.size
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close", color = MdColors.Accent) }
-        },
-        title = {
-            Text(
-                "Self-tests: $passed/${results.size} passed",
-                color = if (allPassed) MdColors.Accent else MdColors.OnSurface,
-            )
-        },
-        text = {
-            androidx.compose.foundation.lazy.LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.heightIn(max = 420.dp),
-            ) {
-                items(results) { r ->
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                if (r.passed) Icons.Outlined.Check else Icons.Outlined.Close,
-                                contentDescription = if (r.passed) "passed" else "failed",
-                                tint = if (r.passed) MdColors.Accent else MdColors.DangerFg,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(r.name, color = MdColors.OnSurface, style = MaterialTheme.typography.bodyMedium)
-                        }
-                        r.error?.let { err ->
-                            Text(
-                                err,
-                                color = MdColors.DangerFg,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.padding(start = 26.dp, top = 2.dp),
-                            )
-                        }
-                    }
-                }
-            }
-        },
-        containerColor = MdColors.SurfaceHi,
-    )
 }
 
 @Composable
@@ -383,7 +327,6 @@ private fun SearchBarWithMenu(
     onOpenSettings: () -> Unit,
     onNewFolder: () -> Unit,
     onRefresh: () -> Unit,
-    onRunTests: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     var sortMenuOpen by remember { mutableStateOf(false) }
@@ -428,11 +371,6 @@ private fun SearchBarWithMenu(
                     text = { Text("Settings", color = MdColors.OnSurface) },
                     leadingIcon = { Icon(Icons.Outlined.Settings, null, tint = MdColors.OnSurfaceDim) },
                     onClick = { menuOpen = false; onOpenSettings() },
-                )
-                DropdownMenuItem(
-                    text = { Text("Run self-tests", color = MdColors.OnSurface) },
-                    leadingIcon = { Icon(Icons.Outlined.Science, null, tint = MdColors.OnSurfaceDim) },
-                    onClick = { menuOpen = false; onRunTests() },
                 )
             }
             DropdownMenu(
@@ -482,7 +420,7 @@ private fun SearchBarWithMenu(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FolderCard(
+internal fun FolderCard(
     folder: FolderInfo,
     expanded: Boolean,
     noteCount: Int,
@@ -759,7 +697,7 @@ internal fun NoteCard(
 }
 
 @Composable
-private fun ManagePermissionScreen(onGrant: () -> Unit) {
+internal fun ManagePermissionScreen(onGrant: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -785,7 +723,7 @@ private fun ManagePermissionScreen(onGrant: () -> Unit) {
 }
 
 @Composable
-private fun EmptyFolderState(onPick: () -> Unit) {
+internal fun EmptyFolderState(onPick: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -808,7 +746,7 @@ private fun EmptyFolderState(onPick: () -> Unit) {
 }
 
 @Composable
-private fun UpdateBanner(
+internal fun UpdateBanner(
     version: String,
     isDownloading: Boolean,
     onInstall: () -> Unit,
@@ -860,6 +798,9 @@ private fun EmptyNotesPlaceholder() {
             color = MdColors.OnSurfaceDim, style = MaterialTheme.typography.bodyMedium)
     }
 }
+
+@androidx.compose.runtime.Composable
+internal fun EmptyNotesPlaceholderPreview() = EmptyNotesPlaceholder()
 
 private val dateFmt = SimpleDateFormat("d/M/yy, h:mm a", Locale.getDefault())
 private val dateFmtDateOnly = SimpleDateFormat("d/M/yy", Locale.getDefault()).also {

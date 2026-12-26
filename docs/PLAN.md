@@ -1,8 +1,8 @@
 # BlackNote — Final Build Plan
 
-> **Historical document.** This was the initial design plan written before implementation. For the current architecture, behavior, and release history, see [`OVERVIEW.md`](OVERVIEW.md). For build/publish operations, see [`HANDOVER.md`](HANDOVER.md) and [`BUILD.md`](BUILD.md). Current version: **v1.9.4**.
+> **Historical document.** This was the initial design plan. The Rust/UniFFI core it describes was removed. The shipping app is Kotlin and Jetpack Compose. For the current architecture see [`OVERVIEW.md`](OVERVIEW.md). For build and publish see [`HANDOVER.md`](HANDOVER.md). Current version is `versionName` in `app/app/build.gradle.kts` (1.15.1).
 
-A crisp, modern, dark-themed Android Markdown note-taking app matching the supplied screenshots exactly. Built with Jetpack Compose + Rust-via-UniFFI hybrid for native crispness + Rust speed/reliability.
+The notes below are the original plan, kept so the early decisions stay readable. Do not follow the Rust, UniFFI, `/root/BlackNote`, or `TestSafStore` steps.
 
 ---
 

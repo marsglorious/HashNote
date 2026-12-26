@@ -1,10 +1,14 @@
 import java.io.File
+import java.util.Properties
 
 plugins {
     id("org.jetbrains.kotlin.android")
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("app.cash.paparazzi")
 }
+
+val keystorePropsFile = rootProject.file("keystore.properties")
 
 android {
     namespace = "com.marsglorious.blacknote"
@@ -14,41 +18,50 @@ android {
         applicationId = "com.marsglorious.blacknote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 101
-        versionName = "1.15.0"
+        versionCode = 102
+        versionName = "1.15.1"
         vectorDrawables { useSupportLibrary = true }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-
-    // TCG (no-KVM) emulators are very slow; default ~5s adb shell timeouts cause
-    // "Unknown API Level" skips during connectedDebugAndroidTest.
 
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
         }
         animationsDisabled = true
-        managedDevices {
-            localDevices {
-                create("pixel7") {
-                    device = "Pixel 7"
-                    apiLevel = 34
-                    systemImageSource = "google"
-                }
+    }
+
+    signingConfigs {
+        create("release") {
+            if (!keystorePropsFile.exists()) {
+                throw GradleException(
+                    "keystore.properties not found at ${keystorePropsFile.absolutePath}. " +
+                    "Cannot build a release APK without signing credentials."
+                )
             }
+            val props = Properties().apply { keystorePropsFile.inputStream().use { load(it) } }
+            storeFile = File(props.getProperty("storeFile")
+                ?: throw GradleException("keystore.properties missing storeFile"))
+            storePassword = props.getProperty("storePassword")
+                ?: throw GradleException("keystore.properties missing storePassword")
+            keyAlias = props.getProperty("keyAlias")
+                ?: throw GradleException("keystore.properties missing keyAlias")
+            keyPassword = props.getProperty("keyPassword")
+                ?: throw GradleException("keystore.properties missing keyPassword")
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 
     lint {
-        checkReleaseBuilds = false  // skip the multi-minute lintVitalRelease pass
+        checkReleaseBuilds = false
         abortOnError = false
     }
 
@@ -102,13 +115,11 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.datastore:datastore-preferences:1.0.0")
-    implementation("androidx.graphics:graphics-path:1.1.0")
-    implementation("net.java.dev.jna:jna:5.19.1@aar")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    // Robolectric (JVM tests)
+    // Unit tests (plain JUnit + Robolectric for the SQLite test only)
+    testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.12.2")
     testImplementation("androidx.test:core:1.5.0")
     testImplementation("androidx.test.ext:junit:1.1.5")

@@ -2,6 +2,8 @@ package com.marsglorious.blacknote.data
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -21,6 +23,9 @@ open class NoteRepository(
     val fs: FileStore = FileStore(ctx),
 ) {
     open val hasNativeIndex: Boolean get() = index != null
+
+    /** Serialises every note-file mutation so startup passes cannot race the editor autosave. */
+    private val fileMutex = Mutex()
 
     /** Instant — pulls whatever is currently cached in the FTS index. May be stale. */
     suspend fun cachedNotes(limit: Int = 20000): List<Note> = withContext(Dispatchers.IO) {
@@ -168,30 +173,61 @@ open class NoteRepository(
         parent: String,
         text: String,
         existingCreatedMillis: Long = 0L,
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = fileMutex.withLock {
+        withContext(Dispatchers.IO) { writeBody(path, parent, text, existingCreatedMillis) }
+    }
+
+    /**
+     * Read-modify-write under [fileMutex]. Does not bump mtime when [transform]
+     * returns the text already on disk.
+     */
+    open suspend fun rewriteIfChanged(
+        path: String,
+        parent: String,
+        existingCreatedMillis: Long,
+        transform: (String) -> String,
+    ): Boolean = fileMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val body = fs.readTextOrNull(path) ?: return@withContext false
+            val updated = transform(body)
+            if (updated == body) return@withContext false
+            return@withContext writeBody(path, parent, updated, existingCreatedMillis)
+        }
+    }
+
+    private fun writeBody(
+        path: String,
+        parent: String,
+        text: String,
+        existingCreatedMillis: Long,
+    ): Boolean {
         val ok = fs.writeText(path, text)
-        if (!ok) return@withContext false
+        if (!ok) return false
         val idx = index
         if (idx != null) {
             runCatching {
                 val fileName = File(path).name
                 val meta = extractMeta(path, parent, fileName, text, System.currentTimeMillis())
                 val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, path)
-                idx.upsert(meta.path, meta.parent, meta.title, text, meta.label, meta.tags,
+                // List title is the filename. The index stores the same title so search matches the list.
+                idx.upsert(meta.path, meta.parent, titleFromFileName(fileName), text, meta.label, meta.tags,
                            meta.modifiedMillis, effectiveCreated)
             }
         }
-        true
+        return true
     }
 
     open suspend fun copyImageToAttachments(uri: android.net.Uri, noteParentPath: String): String? =
         withContext(Dispatchers.IO) { fs.copyUriToAttachments(uri, noteParentPath) }
 
     open suspend fun setRating(path: String, parent: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean =
-        withContext(Dispatchers.IO) {
-            val text = fs.readTextOrNull(path) ?: return@withContext false
-            val updated = applyRatingToBody(text, rating)
-            write(path, parent, updated, existingCreatedMillis)
+        fileMutex.withLock {
+            withContext(Dispatchers.IO) {
+                val text = fs.readTextOrNull(path) ?: return@withContext false
+                val updated = applyRatingToBody(text, rating)
+                if (updated == text) return@withContext true
+                return@withContext writeBody(path, parent, updated, existingCreatedMillis)
+            }
         }
 
     open suspend fun create(parentFolder: String?): Pair<String, String>? = withContext(Dispatchers.IO) {
@@ -299,7 +335,7 @@ open class NoteRepository(
     open suspend fun renameToMatchTitle(
         currentUri: String, parent: String, desiredTitle: String,
         existingCreatedMillis: Long = 0L,
-    ): String = withContext(Dispatchers.IO) {
+    ): String = fileMutex.withLock { withContext(Dispatchers.IO) {
         val current = File(currentUri)
         if (!current.exists()) return@withContext currentUri
         val currentName = current.name
@@ -323,12 +359,12 @@ open class NoteRepository(
             val meta = extractMeta(newPath, parent, attempt, text, System.currentTimeMillis())
             val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, newPath)
             runCatching {
-                idx.upsert(meta.path, meta.parent, meta.title, text, meta.label, meta.tags,
+                idx.upsert(meta.path, meta.parent, titleFromFileName(attempt), text, meta.label, meta.tags,
                            meta.modifiedMillis, effectiveCreated)
             }
         }
         newPath
-    }
+    } }
 
     /** Create a folder under the root, returning its path string for optimistic UI updates. */
     suspend fun createFolderReturningUri(name: String): String? = withContext(Dispatchers.IO) {

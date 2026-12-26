@@ -69,12 +69,15 @@ open class FileStore(private val ctx: Context) {
 
     open fun moveFile(source: File, targetDir: File): File? {
         val dest = File(targetDir, source.name)
-        return if (source.renameTo(dest)) dest
-        else runCatching {
-            source.copyTo(dest, overwrite = true)
-            source.delete()
-            dest
-        }.getOrNull()
+        if (source.renameTo(dest)) return dest
+        val copied = runCatching { source.copyTo(dest, overwrite = true) }.getOrNull() ?: return null
+        val sameLength = copied.exists() && copied.length() == source.length()
+        if (!sameLength || !source.delete()) {
+            // A failed delete would leave two copies. Drop the copy and keep the original.
+            runCatching { copied.delete() }
+            return null
+        }
+        return copied
     }
 
     open fun copyFile(source: File, targetDir: File): File? {

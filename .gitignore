@@ -31,3 +31,8 @@ app/app/src/main/assets/git_hash.txt
 /app/app/n[0-9]*
 /app/app/g[0-9]*
 /app/app/j[0-9]*
+
+# Release signing — never commit keystores or signing credentials
+*.jks
+*.keystore
+keystore.properties

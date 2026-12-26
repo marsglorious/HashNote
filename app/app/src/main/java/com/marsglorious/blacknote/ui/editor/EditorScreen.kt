@@ -529,7 +529,7 @@ private fun BodyField(value: TextFieldValue, onChange: (TextFieldValue) -> Unit,
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HashtagPickerPanel(
+internal fun HashtagPickerPanel(
     suggestions: List<HashtagSuggestion>,
     currentInNote: Set<String>,
     showScoreDetails: Boolean,

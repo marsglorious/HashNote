@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# final_export — publish the freshest signed APK to /var/www/downloads.
+# final_export — publish the freshest signed APK to /var/www/d.
+# Public URL is https://georealms.net/d/ (nginx 301s /downloads/ to the /d/ index).
 #
 # Contract for future iterations / agents:
 #   * After ANY successful build of BlackNote, run this script.
@@ -8,7 +9,7 @@
 #
 # Behavior:
 #   1. Locates the freshest *.apk under app/app/build/outputs/apk/
-#   2. Atomic-copies it to /var/www/downloads/blacknote.apk
+#   2. Atomic-copies it to /var/www/d/blacknote.apk and writes latest.json
 #   3. Also writes a versioned snapshot blacknote-<version>-<sha>.apk
 #   4. Sets mode 0644
 #   5. Prints the public install URL
@@ -16,7 +17,7 @@ set -euo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APK_SEARCH_ROOT="${PROJECT_ROOT}/app/app/build/outputs/apk"
-PUBLISH_DIR="/var/www/downloads"
+PUBLISH_DIR="/var/www/d"
 STABLE_NAME="blacknote.apk"
 
 log()  { printf '\033[1;36m[final_export]\033[0m %s\n' "$*"; }
@@ -43,6 +44,11 @@ VERSION="$(grep -E 'versionName\s*=' "${PROJECT_ROOT}/app/app/build.gradle.kts" 
 SHA="$(git -C "${PROJECT_ROOT}" rev-parse --short HEAD 2>/dev/null || echo nogit)"
 SNAPSHOT_NAME="blacknote-${VERSION}-${SHA}.apk"
 
+# Keep the previous stable APK, then publish stable + versioned names.
+if [[ -f "${PUBLISH_DIR}/${STABLE_NAME}" ]]; then
+    cp -f "${PUBLISH_DIR}/${STABLE_NAME}" "${PUBLISH_DIR}/blacknote.prev.apk"
+fi
+
 # Atomic publish — write to tempfile on the SAME filesystem, then mv
 TMP="$(mktemp -p "${PUBLISH_DIR}" .blacknote.XXXXXX.apk)"
 trap 'rm -f "${TMP}"' EXIT
@@ -53,7 +59,14 @@ cp -f "${PUBLISH_DIR}/${STABLE_NAME}" "${PUBLISH_DIR}/${SNAPSHOT_NAME}"
 chmod 0644 "${PUBLISH_DIR}/${SNAPSHOT_NAME}"
 trap - EXIT
 
+VERSION_CODE="$(grep -E 'versionCode\s*=' "${PROJECT_ROOT}/app/app/build.gradle.kts" \
+    | head -1 | grep -oE '[0-9]+' || echo 0)"
+printf '{"version":"%s","versionCode":%s,"url":"https://georealms.net/d/%s"}\n' \
+    "${VERSION}" "${VERSION_CODE}" "${SNAPSHOT_NAME}" > "${PUBLISH_DIR}/latest.json"
+chmod 0644 "${PUBLISH_DIR}/latest.json"
+
 SIZE="$(du -h "${PUBLISH_DIR}/${STABLE_NAME}" | cut -f1)"
 log "published: ${PUBLISH_DIR}/${STABLE_NAME} (${SIZE})"
 log "snapshot : ${PUBLISH_DIR}/${SNAPSHOT_NAME}"
-log "install URL (replace <host>): https://<host>/downloads/${STABLE_NAME}"
+log "install  : https://georealms.net/d/${SNAPSHOT_NAME}"
+log "latest   : ${PUBLISH_DIR}/latest.json"

@@ -84,10 +84,9 @@ fun RenderView(
                     }
                     is RenderBlock.MdImage -> {
                         val absPath = remember(block.path, noteParentPath) {
-                            if (noteParentPath.isNotEmpty()) File(noteParentPath, block.path).absolutePath
-                            else block.path
+                            resolveImagePath(block.path, noteParentPath)
                         }
-                        EmbeddedImage(absPath, block.alt)
+                        if (absPath != null) EmbeddedImage(absPath, block.alt)
                     }
                     is RenderBlock.Table -> TableBlock(block)
                 }
@@ -175,6 +174,32 @@ private fun EmbeddedImage(absolutePath: String, alt: String) {
         )
         Spacer(Modifier.height(6.dp))
     }
+}
+
+/**
+ * Resolve an image path from a markdown link to an absolute file path, sandboxed to the
+ * note's parent directory. Returns null for absolute paths or traversal outside the folder.
+ */
+internal fun resolveImagePath(imagePath: String, noteParentPath: String): String? {
+    if (noteParentPath.isEmpty()) return null
+    val trimmed = imagePath.trim()
+    if (trimmed.isEmpty()) return null
+    // Absolute children must be rejected before joining. On Android, File(parent, "/etc/passwd")
+    // ignores the parent. On the host JVM used by unit tests, that call joins under the parent,
+    // so a later "is it inside the folder" check would incorrectly accept it.
+    if (isAbsoluteImageRef(trimmed)) return null
+    val parent = File(noteParentPath).canonicalFile
+    val candidate = File(parent, trimmed).canonicalFile
+    if (!candidate.path.startsWith(parent.path + File.separator) &&
+        candidate.path != parent.path) return null
+    return candidate.absolutePath
+}
+
+private fun isAbsoluteImageRef(path: String): Boolean {
+    if (path.startsWith("/") || path.startsWith("\\")) return true
+    if (path.startsWith("file:", ignoreCase = true)) return true
+    if (Regex("""^[A-Za-z]:[\\/]""").containsMatchIn(path)) return true
+    return File(path).isAbsolute
 }
 
 private fun decodeBitmap(path: String): ImageBitmap? {

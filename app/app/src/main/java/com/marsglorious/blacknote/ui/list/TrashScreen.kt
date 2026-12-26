@@ -30,6 +30,17 @@ import com.marsglorious.blacknote.viewmodel.AppViewModel
 import com.marsglorious.blacknote.viewmodel.UiState
 
 @Composable
+internal fun TrashEmptyState() {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text(
+            "Trash is empty.",
+            color = MdColors.OnSurfaceDim,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
+}
+
+@Composable
 fun TrashScreen(state: UiState, viewModel: AppViewModel) {
     // System back: dismiss viewer first, then return to list.
     BackHandler {
@@ -60,10 +71,7 @@ fun TrashScreen(state: UiState, viewModel: AppViewModel) {
         }
         Spacer(Modifier.height(8.dp))
         if (state.trashNotes.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Trash is empty.",
-                    color = MdColors.OnSurfaceDim, style = MaterialTheme.typography.bodyMedium)
-            }
+            TrashEmptyState()
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(state.trashNotes, key = { it.path }) { note ->

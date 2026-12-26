@@ -5,9 +5,6 @@ import com.marsglorious.blacknote.viewmodel.SortMode
 import com.marsglorious.blacknote.viewmodel.noteComparator
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import org.junit.runner.RunWith
-import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.Config
 
 /**
  * Regression tests for non-deterministic note ordering across app restarts.
@@ -18,15 +15,9 @@ import org.robolectric.annotation.Config
  * (FAT32 directory entry order, inode order, provider-internal page order…). Any two
  * notes with the same timestamp therefore shuffle on every start.
  *
- * The fast walk makes this worse: every note is stamped createdMillis = mtime. FAT32/
- * exFAT mtime has 2-second resolution, so notes created within the same 2 seconds are
- * indistinguishable by the primary sort key.
- *
  * Fix: add path as a stable, unique tiebreaker on every comparator so the output order
  * is fully determined by the notes themselves, not by the walk's enumeration order.
  */
-@RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
 class NoteOrderingTest {
 
     private fun note(path: String, ts: Long, title: String = "Title") =

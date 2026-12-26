@@ -88,10 +88,16 @@ class SearchIndex(dbPath: String) {
         if (trimmed.isEmpty()) return allSorted(limit)
         val terms = trimmed.lowercase().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
 
-        // Pre-filter with LIKE so we only load bodies of rows that could possibly match,
-        // instead of pulling the full body of every note into memory before scoring.
-        val likeClause = terms.indices.joinToString(" OR ") { "(title LIKE ? OR label LIKE ? OR body LIKE ?)" }
-        val params = terms.flatMap { t -> listOf("%$t%", "%$t%", "%$t%") }.toTypedArray()
+        // Pre-filter with LIKE so we only load bodies of rows that could possibly match.
+        // Escape LIKE special chars (% and _) so a literal "%" in a query doesn't expand.
+        fun escapeLike(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        val likeClause = terms.indices.joinToString(" OR ") {
+            "(title LIKE ? ESCAPE '\\' OR label LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        }
+        val params = terms.flatMap { t ->
+            val e = "%${escapeLike(t)}%"
+            listOf(e, e, e)
+        }.toTypedArray()
 
         val scored = ArrayList<Pair<Long, NoteMeta>>()
         db.rawQuery(
