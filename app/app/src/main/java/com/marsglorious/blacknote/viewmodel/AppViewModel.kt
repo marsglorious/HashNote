@@ -243,7 +243,14 @@ sealed class FolderPickerTask {
     data class MoveMany(val paths: List<String>) : FolderPickerTask()
 }
 
-class AppViewModel(private val app: App, private val repo: NoteRepository) : ViewModel() {
+class AppViewModel(
+    private val app: App,
+    private val repo: NoteRepository,
+    /** Test seam: overrides the storage-permission check (the self-test app has no all-files access). */
+    private val storagePermissionOverride: (() -> Boolean)? = null,
+    /** Test seam: lets tests and the self-test app start without a network update check. */
+    private val checkUpdatesOnStart: Boolean = true,
+) : ViewModel() {
     private val _ui = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _ui.asStateFlow()
 
@@ -281,6 +288,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
     private var openedNoteTitle: String = ""
 
     private fun storagePermissionGranted(): Boolean {
+        storagePermissionOverride?.let { return it() }
         // Android 11+ (API 30+): need MANAGE_EXTERNAL_STORAGE to list generic files
         // like .md via java.io.File. Without it, File.listFiles() on external storage
         // silently omits non-media files under scoped storage rules.
@@ -311,7 +319,7 @@ class AppViewModel(private val app: App, private val repo: NoteRepository) : Vie
             if (!hasFolder || needsPermission) return@launch
             loadNotesFromDiskAndCache(folderPath)
         }
-        checkForUpdate()
+        if (checkUpdatesOnStart) checkForUpdate()
     }
 
     fun checkForUpdate() {

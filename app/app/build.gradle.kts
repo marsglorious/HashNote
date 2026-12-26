@@ -58,7 +58,24 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("release")
         }
+        // "HashNote Test": a separate installable app (own package, own storage, own database)
+        // that runs the on-device test suite. Signed with the release key and not debuggable,
+        // so timings match the real app. Test code lives in src/selftest and is NOT part of
+        // the release source set.
+        create("selftest") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".selftest"
+            versionNameSuffix = "-selftest"
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("release")
+            matchingFallbacks += listOf("release")
+            proguardFiles("selftest-rules.pro")
+        }
     }
+
+    // The self-test engine is also compiled into debug so JVM (Robolectric) tests can cover
+    // its safety guard and run the suite small. Release never sees src/selftest.
+    sourceSets.getByName("debug").java.srcDir("src/selftest/java")
 
     lint {
         checkReleaseBuilds = false

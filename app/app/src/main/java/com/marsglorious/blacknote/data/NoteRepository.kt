@@ -1,6 +1,7 @@
 package com.marsglorious.blacknote.data
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,6 +22,9 @@ open class NoteRepository(
     private val ctx: Context,
     private val index: SearchIndex?,
     val fs: FileStore = FileStore(ctx),
+    /** File and index work runs here. Tests pass their test dispatcher to keep virtual time. */
+    private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val cpu: CoroutineDispatcher = Dispatchers.Default,
 ) {
     open val hasNativeIndex: Boolean get() = index != null
 
@@ -28,7 +32,7 @@ open class NoteRepository(
     private val fileMutex = Mutex()
 
     /** Instant — pulls whatever is currently cached in the FTS index. May be stale. */
-    suspend fun cachedNotes(limit: Int = 20000): List<Note> = withContext(Dispatchers.IO) {
+    suspend fun cachedNotes(limit: Int = 20000): List<Note> = withContext(io) {
         if (index == null) return@withContext emptyList()
         runCatching {
             index.allSorted(limit.toUInt()).map { meta ->
@@ -38,7 +42,7 @@ open class NoteRepository(
     }
 
     /** Walk the file tree, refresh the FTS index, return (notes, folders). */
-    open suspend fun refreshTree(): TreeSnapshot = withContext(Dispatchers.IO) {
+    open suspend fun refreshTree(): TreeSnapshot = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext TreeSnapshot.EMPTY
         val notes = mutableListOf<Note>()
         val folders = mutableListOf<FolderInfo>()
@@ -53,7 +57,7 @@ open class NoteRepository(
         (File(root, TRASH_FOLDER_NAME).takeIf { it.isDirectory }
             ?: File(root, TRASH_FOLDER_LEGACY).takeIf { it.isDirectory })
 
-    open suspend fun refreshTrash(): List<Note> = withContext(Dispatchers.IO) {
+    open suspend fun refreshTrash(): List<Note> = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext emptyList()
         val trash = findTrashFolder(root) ?: return@withContext emptyList()
         val notes = mutableListOf<Note>()
@@ -115,7 +119,7 @@ open class NoteRepository(
     }
 
     open suspend fun search(query: String, fallback: List<Note>, limit: Int = 200): List<Note> =
-        withContext(Dispatchers.Default) {
+        withContext(cpu) {
             val q = query.trim()
             if (q.isEmpty()) return@withContext fallback
             if (index != null) {
@@ -127,7 +131,7 @@ open class NoteRepository(
             }
         }
 
-    open suspend fun read(path: String): String? = withContext(Dispatchers.IO) {
+    open suspend fun read(path: String): String? = withContext(io) {
         fs.readTextOrNull(path)
     }
 
@@ -135,7 +139,7 @@ open class NoteRepository(
      * Read a single note's body, extract its metadata, upsert the FTS index, and return
      * an enriched copy with preview/tags/label populated.
      */
-    open suspend fun enrichOne(note: Note): Note? = withContext(Dispatchers.IO) {
+    open suspend fun enrichOne(note: Note): Note? = withContext(io) {
         val text = fs.readTextOrNull(note.path) ?: return@withContext null
         val fileName = File(note.path).name
         val meta = runCatching {
@@ -174,7 +178,7 @@ open class NoteRepository(
         text: String,
         existingCreatedMillis: Long = 0L,
     ): Boolean = fileMutex.withLock {
-        withContext(Dispatchers.IO) { writeBody(path, parent, text, existingCreatedMillis) }
+        withContext(io) { writeBody(path, parent, text, existingCreatedMillis) }
     }
 
     /**
@@ -187,7 +191,7 @@ open class NoteRepository(
         existingCreatedMillis: Long,
         transform: (String) -> String,
     ): Boolean = fileMutex.withLock {
-        withContext(Dispatchers.IO) {
+        withContext(io) {
             val body = fs.readTextOrNull(path) ?: return@withContext false
             val updated = transform(body)
             if (updated == body) return@withContext false
@@ -218,11 +222,11 @@ open class NoteRepository(
     }
 
     open suspend fun copyImageToAttachments(uri: android.net.Uri, noteParentPath: String): String? =
-        withContext(Dispatchers.IO) { fs.copyUriToAttachments(uri, noteParentPath) }
+        withContext(io) { fs.copyUriToAttachments(uri, noteParentPath) }
 
     open suspend fun setRating(path: String, parent: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean =
         fileMutex.withLock {
-            withContext(Dispatchers.IO) {
+            withContext(io) {
                 val text = fs.readTextOrNull(path) ?: return@withContext false
                 val updated = applyRatingToBody(text, rating)
                 if (updated == text) return@withContext true
@@ -230,7 +234,7 @@ open class NoteRepository(
             }
         }
 
-    open suspend fun create(parentFolder: String?): Pair<String, String>? = withContext(Dispatchers.IO) {
+    open suspend fun create(parentFolder: String?): Pair<String, String>? = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext null
         val target: File = if (parentFolder.isNullOrBlank() || parentFolder == root.absolutePath) root
             else File(parentFolder).takeIf { it.isDirectory } ?: root
@@ -242,7 +246,7 @@ open class NoteRepository(
         doc.absolutePath to target.absolutePath
     }
 
-    open suspend fun moveToTrash(noteUri: String, parentUri: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun moveToTrash(noteUri: String, parentUri: String): Boolean = withContext(io) {
         val tag = "BlackNote.moveToTrash"
         val root = fs.getRootFile()
             ?: run { android.util.Log.w(tag, "no root folder"); return@withContext false }
@@ -276,7 +280,7 @@ open class NoteRepository(
         true
     }
 
-    open suspend fun restoreFromTrash(noteUri: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun restoreFromTrash(noteUri: String): Boolean = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext false
         val trash = findTrashFolder(root) ?: return@withContext false
         val sourceFile = File(noteUri)
@@ -284,13 +288,13 @@ open class NoteRepository(
         true
     }
 
-    open suspend fun deletePermanently(noteUri: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun deletePermanently(noteUri: String): Boolean = withContext(io) {
         val ok = fs.deleteFile(noteUri)
         if (ok) runCatching { index?.delete(noteUri) }
         ok
     }
 
-    open suspend fun moveTo(noteUri: String, parentUri: String, targetFolderUri: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun moveTo(noteUri: String, parentUri: String, targetFolderUri: String): Boolean = withContext(io) {
         val targetDir = File(targetFolderUri).takeIf { it.isDirectory } ?: return@withContext false
         val sourceFile = File(noteUri)
         val moved = fs.moveFile(sourceFile, targetDir) != null
@@ -309,13 +313,13 @@ open class NoteRepository(
         moved
     }
 
-    open suspend fun copyTo(noteUri: String, targetFolderUri: String): Boolean = withContext(Dispatchers.IO) {
+    open suspend fun copyTo(noteUri: String, targetFolderUri: String): Boolean = withContext(io) {
         val targetDir = File(targetFolderUri).takeIf { it.isDirectory } ?: return@withContext false
         fs.copyFile(File(noteUri), targetDir) != null
     }
 
     /** Permanently delete every note in the trash folder. Returns the number removed. */
-    open suspend fun emptyTrash(): Int = withContext(Dispatchers.IO) {
+    open suspend fun emptyTrash(): Int = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext 0
         val trash = findTrashFolder(root) ?: return@withContext 0
         var removed = 0
@@ -335,7 +339,7 @@ open class NoteRepository(
     open suspend fun renameToMatchTitle(
         currentUri: String, parent: String, desiredTitle: String,
         existingCreatedMillis: Long = 0L,
-    ): String = fileMutex.withLock { withContext(Dispatchers.IO) {
+    ): String = fileMutex.withLock { withContext(io) {
         val current = File(currentUri)
         if (!current.exists()) return@withContext currentUri
         val currentName = current.name
@@ -367,7 +371,7 @@ open class NoteRepository(
     } }
 
     /** Create a folder under the root, returning its path string for optimistic UI updates. */
-    suspend fun createFolderReturningUri(name: String): String? = withContext(Dispatchers.IO) {
+    suspend fun createFolderReturningUri(name: String): String? = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext null
         val safe = sanitizeFileName(name, fallback = "Folder")
         if (File(root, safe).exists()) return@withContext null
