@@ -117,7 +117,8 @@ class AppViewModelFeatureTest {
         val repo = object : NoteRepository(ctx, null, fakeFs) {
             override suspend fun refreshTree() = TreeSnapshot.EMPTY
         }
-        val vm = AppViewModel(app, repo)
+        // No update check: unit tests must not reach the network.
+        val vm = AppViewModel(app, repo, checkUpdatesOnStart = false)
         // Before bootstrap resolves, folder status is unknown so the list screen renders
         // nothing rather than the "Pick a folder" placeholder — no flash.
         assertTrue("folder status must be unknown pre-bootstrap", !vm.uiState.value.folderKnown)

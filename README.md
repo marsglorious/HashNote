@@ -43,3 +43,15 @@ cd app
 ./gradlew verifyPaparazziDebug       # Paparazzi snapshot tests
 ./gradlew recordPaparazziDebug       # Update snapshots
 ```
+
+## Automatic checks
+
+Every push to `main` and every pull request runs [`.github/workflows/android.yml`](.github/workflows/android.yml) on GitHub Actions. You can also start it by hand with **Run workflow** on the repo's Actions tab. It:
+
+1. runs all unit tests (including Robolectric) and checks every Paparazzi screenshot against `app/app/src/test/snapshots/`,
+2. builds a **debug** APK and attaches it to the run as `hashnote-debug-TEST-BUILD-not-for-release`,
+3. attaches the test reports and screenshot differences if anything fails.
+
+The results are on the [Actions page](https://github.com/marsglorious/HashNote/actions). A green tick next to a commit means everything passed.
+
+GitHub never sees the release key. The CI APK is a test build signed with a throwaway debug key, so it installs as a separate app from HashNote. Signed releases are still built on the server, using `app/keystore.properties`. Debug builds and tests need neither that file nor `local.properties`.

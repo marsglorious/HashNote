@@ -1,0 +1,88 @@
+# Automatic checks for HashNote.
+# GitHub runs this on its own machines: it builds the app, runs every unit test and
+# screenshot check, and keeps the results so they can be downloaded from the run page.
+name: Android CI
+
+# When it runs: every push to main, every pull request, and the "Run workflow" button
+# on the Actions tab (workflow_dispatch).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# What the run may do with the repo: only read it. It cannot push, comment or change settings.
+permissions:
+  contents: read
+
+# If a newer push arrives for the same branch or pull request while a run is still going,
+# stop the older run. Only the latest code matters.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test and build debug APK
+    # A fresh Linux machine from GitHub. Its Android SDK is preinstalled (ANDROID_HOME is set),
+    # so no local.properties is needed.
+    runs-on: ubuntu-latest
+    # Give up after 45 minutes instead of hanging and using up free minutes.
+    timeout-minutes: 45
+
+    # The Gradle project lives in the app/ folder, so every "run" step starts there.
+    defaults:
+      run:
+        working-directory: app
+
+    steps:
+      # Copy the repository's code onto the machine.
+      - name: Check out code
+        uses: actions/checkout@v7
+
+      # Install Java 21 (Temurin build). The Android Gradle plugin needs Java 17 or newer;
+      # 21 is what the server builds with.
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # Set up Gradle and cache its downloads between runs, so later runs are faster.
+      # It also checks that the gradle-wrapper.jar in the repo is a genuine Gradle file.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      # Run all JVM unit tests (including the Robolectric real-stack tests), then compare
+      # every Paparazzi screenshot with the saved images in app/app/src/test/snapshots.
+      # There is no signing key here on purpose: debug builds and tests do not need one.
+      - name: Unit tests and screenshot checks
+        run: ./gradlew testDebugUnitTest verifyPaparazziDebug
+
+      # Build a debug APK. It is signed with a throwaway debug key, not the release key,
+      # so it installs as a test build only. Real releases are built and signed on the server.
+      - name: Build debug APK
+        run: ./gradlew assembleDebug
+
+      # Make the APK downloadable from the run's page for 14 days.
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: hashnote-debug-TEST-BUILD-not-for-release
+          path: app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      # Only when something failed: upload the test reports and the screenshot differences,
+      # so the reason can be read without rerunning anything.
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: |
+            app/app/build/reports/tests/
+            app/app/build/test-results/
+            app/app/build/paparazzi/failures/
+          if-no-files-found: ignore
+          retention-days: 14

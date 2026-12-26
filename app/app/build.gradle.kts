@@ -31,14 +31,10 @@ android {
         animationsDisabled = true
     }
 
-    signingConfigs {
+    // The release key is only on the build server. Without keystore.properties, debug builds and
+    // tests still work (as on GitHub Actions); building release or selftest fails, see below.
+    if (keystorePropsFile.exists()) signingConfigs {
         create("release") {
-            if (!keystorePropsFile.exists()) {
-                throw GradleException(
-                    "keystore.properties not found at ${keystorePropsFile.absolutePath}. " +
-                    "Cannot build a release APK without signing credentials."
-                )
-            }
             val props = Properties().apply { keystorePropsFile.inputStream().use { load(it) } }
             storeFile = File(props.getProperty("storeFile")
                 ?: throw GradleException("keystore.properties missing storeFile"))
@@ -56,7 +52,7 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
         }
         // "HashNote Test": a separate installable app (own package, own storage, own database)
         // that runs the on-device test suite. Signed with the release key and not debuggable,
@@ -67,7 +63,7 @@ android {
             applicationIdSuffix = ".selftest"
             versionNameSuffix = "-selftest"
             isDebuggable = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = signingConfigs.findByName("release")
             matchingFallbacks += listOf("release")
             proguardFiles("selftest-rules.pro")
         }
@@ -102,6 +98,20 @@ android {
 }
 
 tasks.register("prepareKotlinBuildScriptModel") {}
+
+// Release and selftest APKs must be signed with the release key. Fail early, never fall back
+// to an unsigned or debug-signed APK.
+val requireReleaseKey = tasks.register("requireReleaseKey") {
+    val file = keystorePropsFile
+    doLast {
+        if (!file.exists()) throw GradleException(
+            "keystore.properties not found at ${file.absolutePath}. " +
+                "Cannot build a release APK without signing credentials."
+        )
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" || it.name == "preSelftestBuild" }
+    .configureEach { dependsOn(requireReleaseKey) }
 
 tasks.register("writeGitHash") {
     outputs.upToDateWhen { false }
