@@ -1,5 +1,6 @@
 package com.marsglorious.hashnote.ui.editor
 
+import com.marsglorious.hashnote.data.Hashtags
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -151,7 +152,7 @@ private fun AnnotatedString.Builder.renderInline(line: String, onWikiLink: ((Str
                 consumeWebLink(line, i)?.let { i = it } ?: run { append(line[i]); i++ }
             line.startsWith("https://", i) || line.startsWith("http://", i) ->
                 consumeBareUrl(line, i)?.let { i = it } ?: run { append(line[i]); i++ }
-            line[i] == '#' && (i == 0 || !line[i - 1].let { it.isLetterOrDigit() || it == '_' }) ->
+            line[i] == '#' ->
                 consumeHashtag(line, i, onHashtag)?.let { i = it } ?: run { append(line[i]); i++ }
             line.startsWith("**", i) -> consumePair(line, i, "**",
                 SpanStyle(fontWeight = FontWeight.Bold)
@@ -228,15 +229,12 @@ private fun AnnotatedString.Builder.consumeWebLink(line: String, i: Int): Int? {
 }
 
 private fun AnnotatedString.Builder.consumeHashtag(line: String, i: Int, onHashtag: ((String) -> Unit)? = null): Int? {
-    var end = i + 1
-    while (end < line.length && (line[end].isLetterOrDigit() || line[end] == '_' || line[end] == '-' || line[end] == '/')) end++
-    if (end == i + 1) return null
-    val tag = line.substring(i, end)
-    if (tag.substring(1).all { it.isDigit() }) return null
-    val tagName = tag.substring(1).lowercase()
-    val rating = NoteRating.fromKey(tagName)
-    val color = if (rating != null) MdColors.ratingColor(rating) else MdColors.hashtagColor(tagName)
-    val bgAlpha = if (rating != null) 0.38f else 0.18f
+    val m = Hashtags.REGEX.matchAt(line, i) ?: return null
+    if (m.groupValues[1].all { it.isDigit() }) return null
+    val tag = m.value
+    val end = i + tag.length
+    val tagName = m.groupValues[1].lowercase()
+    val (color, bgAlpha) = tagColor(tagName)
     val start = length
     if (onHashtag != null) {
         pushLink(androidx.compose.ui.text.LinkAnnotation.Clickable("hashtag") { onHashtag(tagName) })
@@ -480,35 +478,22 @@ private fun AnnotatedString.Builder.applyInlinePairs(src: String, marker: String
     }
 }
 
-private fun isHashtagChar(c: Char) = c.isLetterOrDigit() || c == '_' || c == '-' || c == '/'
+private fun tagColor(tagName: String): Pair<androidx.compose.ui.graphics.Color, Float> {
+    val rating = NoteRating.fromKey(tagName)
+    return if (rating != null) MdColors.ratingColor(rating) to 0.38f else MdColors.hashtagColor(tagName) to 0.18f
+}
 
 private fun AnnotatedString.Builder.applyHashtags(src: String) {
-    var i = 0
-    while (i < src.length) {
-        if (src[i] != '#') { i++; continue }
-        val prev = if (i == 0) ' ' else src[i - 1]
-        // skip heading lines: '#' at line start followed by space or more '#'s then space
-        if (prev == '\n' || i == 0) {
-            var j = i
-            while (j < src.length && j - i < 6 && src[j] == '#') j++
-            if (j < src.length && src[j] == ' ') { i = j; continue }
-        }
-        // tag must follow a non-word boundary
-        if (isHashtagChar(prev)) { i++; continue }
-        val start = i + 1
-        var end = start
-        while (end < src.length && isHashtagChar(src[end])) end++
-        if (end > start && !src.substring(start, end).all { it.isDigit() }) {
-            val tagName = src.substring(start, end).lowercase()
-            val rating = NoteRating.fromKey(tagName)
-            val color = if (rating != null) MdColors.ratingColor(rating) else MdColors.hashtagColor(tagName)
-            val bgAlpha = if (rating != null) 0.38f else 0.18f
+    var offset = 0
+    for (line in src.split('\n')) {
+        for (m in Hashtags.inLine(line)) {
+            val (color, bgAlpha) = tagColor(m.groupValues[1].lowercase())
             addStyle(
                 SpanStyle(color = color, background = color.copy(alpha = bgAlpha), fontWeight = FontWeight.SemiBold),
-                i, end,
+                offset + m.range.first, offset + m.range.last + 1,
             )
         }
-        i = end.coerceAtLeast(i + 1)
+        offset += line.length + 1
     }
 }
 

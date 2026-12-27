@@ -36,6 +36,9 @@ class UpdaterUrlTest {
     @Test fun rejectsEncodedTraversal() {
         assertFalse(UpdateUrls.isAllowedApkUrl("https://georealms.net/d/%2e%2e/x.apk"))
         assertFalse(UpdateUrls.isAllowedApkUrl("https://georealms.net/d/hashnote-%2E%2E/x.apk"))
+        // Without a real '/': an encoded "../" still must not get through.
+        assertFalse(UpdateUrls.isAllowedApkUrl("https://georealms.net/d/hashnote-%2e%2e%2fsecret.apk"))
+        assertFalse(UpdateUrls.isAllowedApkUrl("https://georealms.net/d/hashnote-%2E%2E.apk"))
     }
 
     @Test fun acceptsOnlyHashNoteApkNames() {

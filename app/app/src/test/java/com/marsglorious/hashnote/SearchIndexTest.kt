@@ -1,5 +1,7 @@
 package com.marsglorious.hashnote
 
+import android.database.sqlite.SQLiteDatabase
+import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.NoteSearch
 import com.marsglorious.hashnote.data.SearchIndex
 import org.junit.After
@@ -15,54 +17,53 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SearchIndexTest {
-    private fun SearchIndex.paths(q: String) = buildList { candidates(NoteSearch.words(q)) { p, _, _ -> add(p) } }
 
-
-    private val dbFile: File by lazy {
-        File.createTempFile("bn-index-${System.nanoTime()}", ".db").also { it.delete() }
-    }
+    private val dbFile: File by lazy { File.createTempFile("hn-index-${System.nanoTime()}", ".db").also { it.delete() } }
 
     @After fun cleanup() { dbFile.delete() }
 
+    private fun note(path: String, title: String, preview: String = "", mtime: Long = 100L, tags: List<String> = emptyList()) =
+        Note(path, "/n", title, preview, mtime, mtime, tags, null)
+
+    private fun SearchIndex.paths(q: String) = buildList { candidates(NoteSearch.words(q)) { p, _, _ -> add(p) } }
+
     @Test
-    fun upsertAllSortedQueryDeleteRetain() {
+    fun upsertAllMoveDelete() {
         val idx = SearchIndex(dbFile.absolutePath)
-        idx.upsert("/n/old.md", "/n", "Old Note", "boring body", null, listOf("x"), 100L, 0L)
-        idx.upsert("/n/new.md", "/n", "New Note", "zanzibar deep in body", "Src", listOf("y"), 300L, 0L)
+        idx.upsert(note("/n/old.md", "old", "boring", 100L, listOf("x")), "boring body")
+        idx.upsert(note("/n/new.md", "new", "zanzibar", 300L), "zanzibar deep in body")
+        assertEquals(setOf("/n/old.md", "/n/new.md"), idx.all().map { it.path }.toSet())
+        assertEquals("the stored preview and tags come back", "boring", idx.all().first { it.path == "/n/old.md" }.preview)
+        assertEquals(listOf("x"), idx.all().first { it.path == "/n/old.md" }.tags)
+        assertEquals(listOf("/n/new.md"), idx.paths("zanzibar"))
 
-        val all = idx.allSorted(10u)
-        assertEquals(listOf("/n/new.md", "/n/old.md"), all.map { it.path })
-
-        val hits = idx.paths("zanzibar")
-        assertEquals(1, hits.size)
-        assertEquals("/n/new.md", hits[0])
-
-        idx.upsert("/n/old.md", "/n", "Old Note v2", "updated", null, emptyList(), 400L, 0L)
-        assertEquals(2, idx.allSorted(10u).size)
-        assertEquals("/n/old.md", idx.allSorted(10u)[0].path)
+        idx.move("/n/new.md", "/n/Box/new.md", "/n/Box", "new")
+        assertEquals(listOf("/n/Box/new.md"), idx.paths("zanzibar"))
+        assertEquals(300L, idx.all().first { it.path == "/n/Box/new.md" }.modifiedMillis)
 
         idx.delete("/n/old.md")
-        assertEquals(listOf("/n/new.md"), idx.allSorted(10u).map { it.path })
-
-        idx.upsert("/n/keep.md", "/n", "Keep", "k", null, emptyList(), 500L, 0L)
-        idx.retain(listOf("/n/keep.md"))
-        assertEquals(listOf("/n/keep.md"), idx.allSorted(10u).map { it.path })
-
-        idx.retain(emptyList())
-        assertTrue(idx.allSorted(10u).isEmpty())
+        assertEquals(listOf("/n/Box/new.md"), idx.paths().toList())
     }
 
     @Test
-    fun query_escapesLikeSpecialChars() {
+    fun likePreFilter_escapesSpecialCharacters() {
         val idx = SearchIndex(dbFile.absolutePath)
-        idx.upsert("/n/a.md", "/n", "50% done", "half percent", null, emptyList(), 100L, 0L)
-        idx.upsert("/n/b.md", "/n", "wild_card", "underscore note", null, emptyList(), 200L, 0L)
-        idx.upsert("/n/c.md", "/n", "unrelated", "nothing here", null, emptyList(), 300L, 0L)
-
-        // Query for literal "%" should only match the percent note, not everything.
+        idx.upsert(note("/n/a.md", "50% done"), "half percent")
+        idx.upsert(note("/n/b.md", "wild_card"), "underscore note")
+        idx.upsert(note("/n/c.md", "unrelated"), "nothing here")
         assertEquals(listOf("/n/a.md"), idx.paths("%"))
-
-        // Query for literal "_" should only match the underscore note.
         assertEquals(listOf("/n/b.md"), idx.paths("_"))
+    }
+
+    @Test
+    fun anOlderIndexIsDroppedAndRebuilt() {
+        SQLiteDatabase.openOrCreateDatabase(dbFile.absolutePath, null).use { db ->
+            db.execSQL("CREATE TABLE notes (path TEXT PRIMARY KEY, parent TEXT, title TEXT, body TEXT, label TEXT, tags TEXT, modified INTEGER, created INTEGER, rating TEXT)")
+            db.execSQL("INSERT INTO notes VALUES ('/n/a.md', '/n', 'a', 'body', NULL, '', 1, 1, NULL)")
+        }
+        val idx = SearchIndex(dbFile.absolutePath)
+        assertTrue(idx.all().isEmpty())
+        idx.upsert(note("/n/a.md", "a"), "body")
+        assertEquals(1, idx.all().size)
     }
 }

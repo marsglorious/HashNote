@@ -4,12 +4,10 @@ import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.foldersFromNotes
 import com.marsglorious.hashnote.data.stableDisplayDesc
 import com.marsglorious.hashnote.data.titleFromFileName
-import com.marsglorious.hashnote.viewmodel.SortMode
-import com.marsglorious.hashnote.viewmodel.noteComparator
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** Pure JUnit tests for sort order, folder derivation, and title helpers. */
+/** Pure JUnit tests for the walk order, folder derivation and title helpers. (Sort modes: NoteOrderingTest.) */
 class NoteListLogicTest {
 
     private fun note(path: String, mtime: Long, title: String = "T") =
@@ -33,53 +31,6 @@ class NoteListLogicTest {
         assertEquals("/a.md", fwd[0])
         assertEquals("/m.md", fwd[1])
         assertEquals("/z.md", fwd[2])
-    }
-
-    @Test
-    fun noteComparator_dateDesc_usesMtime() {
-        val notes = listOf(
-            note("/new.md", 9000L),
-            note("/old.md", 1000L),
-            note("/mid.md", 5000L),
-        )
-        val sorted = notes.sortedWith(noteComparator(SortMode.DATE_DESC, emptySet()))
-        assertEquals("/new.md", sorted[0].path)
-        assertEquals("/mid.md", sorted[1].path)
-        assertEquals("/old.md", sorted[2].path)
-    }
-
-    @Test
-    fun noteComparator_pinnedNotesAlwaysFirst() {
-        val notes = listOf(note("/a.md", 5000L), note("/b.md", 3000L), note("/c.md", 9000L))
-        val sorted = notes.sortedWith(noteComparator(SortMode.DATE_DESC, setOf("/a.md")))
-        assertEquals("/a.md", sorted[0].path)
-        assertEquals("/c.md", sorted[1].path)
-        assertEquals("/b.md", sorted[2].path)
-    }
-
-    @Test
-    fun contentUriNotes_filteredBeforeDisplay() {
-        val mixed = listOf(
-            note("content://com.android.externalstorage.documents/tree/primary%3ADocuments%2Fnote.md", 9000L),
-            note("/storage/emulated/0/Documents/real.md", 5000L),
-        )
-        val filtered = mixed.filter { !it.path.startsWith("content://") }
-        assertEquals(1, filtered.size)
-        assertEquals("/storage/emulated/0/Documents/real.md", filtered[0].path)
-    }
-
-    @Test
-    fun contentUriNote_doesNotReachEditor() {
-        val stale = note("content://com.android.externalstorage.documents/tree/primary%3ADocuments%2Fold.md", 1000L)
-        val shouldOpen = !stale.path.startsWith("content://")
-        assertEquals("content:// note must be blocked from opening", false, shouldOpen)
-    }
-
-    @Test
-    fun contentUriPath_doesNotReachFileWrite() {
-        val path = "content://com.android.externalstorage.documents/tree/primary%3ADocuments%2Fold.md"
-        val shouldWrite = !path.startsWith("content://")
-        assertEquals("content:// path must be blocked from write", false, shouldWrite)
     }
 
     private fun noteIn(parent: String, name: String) =

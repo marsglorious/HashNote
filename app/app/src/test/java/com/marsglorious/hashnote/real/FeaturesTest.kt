@@ -270,12 +270,20 @@ class FeaturesTest : RealStackTest() {
         assertTrue(root.list()!!.toList().toString(), file("abc").isDirectory)
     }
 
-    @KnownBug("Creating a folder whose name already exists shows the red crash banner instead of a normal message")
     @Test fun createExistingFolder_isNotReportedAsACrash() = test {
         file("Recipes").mkdirs()
         val vm = newVm(); load(vm)
         vm.createFolder("Recipes"); advanceUntilIdle()
         assertNoCrashReport()
+        assertTrue(vm.uiState.value.message!!.contains("Recipes"))
+    }
+
+    @Test fun imageFolderWithoutNotes_isNotShownAsAFolder() = test {
+        put("attachments/photo.jpg", "jpg", OLD)
+        put("Trip/attachments/map.png", "png", OLD)
+        put("Trip/Plan.md", "plan", OLD)
+        val vm = newVm(); load(vm)
+        assertEquals(listOf("Trip"), vm.uiState.value.tree.folders.map { it.name })
     }
 
     @Test fun newNoteInFolder_landsInThatFolder_andFolderExpandsToShowIt() = test {

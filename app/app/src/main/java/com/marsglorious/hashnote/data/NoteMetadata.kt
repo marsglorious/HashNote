@@ -1,95 +1,41 @@
 package com.marsglorious.hashnote.data
 
 /**
- * Derive a note's metadata (title, tags, label, dates, preview) from its raw text.
- *
- * Kotlin port of the former Rust `meta.rs`. Recognises YAML-ish front-matter fenced by
- * `---`, Obsidian-style `#hashtags` in the body, and falls back to the first heading /
- * first line / file name for the title. Behaviour is intentionally identical to the Rust
- * version so existing notes parse the same way.
+ * A note as the list shows it, read from its file: the title is the file name; tags, label, created
+ * date (front matter `created:`) and the preview come from the text ([Hashtags], [previewOf]).
+ * The modified time is the file's own time, so a file changed elsewhere is always noticed.
  */
-fun extractMeta(
-    path: String,
-    parent: String,
-    fileName: String,
-    text: String,
-    modifiedMillis: Long,
-): NoteMeta {
-    var title = ""
+fun extractMeta(path: String, parent: String, fileName: String, text: String, modifiedMillis: Long): Note {
     var label: String? = null
     val tags = mutableListOf<String>()
     var bodyStart = 0
     var createdMillis = 0L
-    var modifiedOverride: Long? = null
 
     val trimmed = text.trimStart()
-    val leading = text.length - trimmed.length
     if (trimmed.startsWith("---")) {
         val end = trimmed.substring(3).indexOf("---")
         if (end >= 0) {
-            val yaml = trimmed.substring(3, 3 + end)
-            for (rawLine in yaml.lines()) {
+            for (rawLine in trimmed.substring(3, 3 + end).lines()) {
                 val line = rawLine.trim()
-                val titleV = stripKey(line, "title")
-                val tagsV = stripKey(line, "tags")
-                val labelV = stripKey(line, "label")
-                val createdV = stripKey(line, "created")
-                val modifiedV = stripKey(line, "modified")
-                val sourceV = stripKey(line, "source")
-                when {
-                    titleV != null -> title = titleV.trim('"')
-                    tagsV != null -> parseTagArray(tagsV, tags)
-                    labelV != null -> label = labelV.trim('"')
-                    createdV != null -> parseIsoDate(createdV)?.let { createdMillis = it }
-                    modifiedV != null -> parseIsoDate(modifiedV)?.let { modifiedOverride = it }
-                    // Surface 'source' as the chip label when no explicit label was set.
-                    sourceV != null -> if (label == null) {
-                        val v = sourceV.trim('"')
-                        if (v.isNotEmpty()) label = v
-                    }
-                }
+                stripKey(line, "tags")?.let { parseTagArray(it, tags) }
+                stripKey(line, "label")?.let { label = it.trim('"') }
+                stripKey(line, "created")?.let { v -> parseIsoDate(v)?.let { createdMillis = it } }
+                // 'source' is shown as the label when there is no explicit label.
+                stripKey(line, "source")?.trim('"')?.takeIf { it.isNotEmpty() && label == null }?.let { label = it }
             }
-            bodyStart = leading + 3 + end + 3
+            bodyStart = text.length - trimmed.length + 3 + end + 3
         }
     }
-
-    val bodyFull = if (bodyStart <= text.length) text.substring(bodyStart) else text
-    val body = bodyFull.trimStart()
-
-    if (title.isEmpty()) {
-        for (line in body.lines()) {
-            val ls = line.trimStart()
-            if (ls.startsWith("#")) {
-                val t = ls.trimStart('#').trim()
-                if (t.isNotEmpty()) { title = t; break }
-            } else if (line.trim().isNotEmpty()) {
-                title = line.trim().take(80)
-                break
-            }
-        }
-    }
-    if (title.isEmpty()) {
-        title = fileName.removeSuffix(".md")
-        if (title.isEmpty()) title = "Untitled"
-    }
-
-    extractHashtags(body, tags)
-    val cleanTags = tags.toSortedSet().toList()
-
-    val preview = body.lines()
-        .filter { it.trim().isNotEmpty() && !it.trimStart().startsWith("#") }
-        .take(3)
-        .joinToString(" ")
-        .take(180)
-
-    return NoteMeta(
+    val body = text.substring(bodyStart.coerceAtMost(text.length)).trimStart()
+    tags += Hashtags.find(body)
+    return Note(
         path = path,
         parent = parent,
-        title = title,
-        preview = preview,
-        modifiedMillis = modifiedOverride ?: modifiedMillis,
+        title = titleFromFileName(fileName),
+        preview = previewOf(body),
+        modifiedMillis = modifiedMillis,
         createdMillis = createdMillis,
-        tags = cleanTags,
+        tags = tags.toSortedSet().toList(),
         label = label,
     )
 }
@@ -124,23 +70,10 @@ private fun parseIsoDate(s: String): Long? {
 
 private fun isLeap(y: Long): Boolean = (y % 4 == 0L && y % 100 != 0L) || (y % 400 == 0L)
 
-// A '#' that is not preceded by a tag character, followed by one or more tag characters
-// (ASCII alphanumerics, '_', '-', '/'). The lookbehind means "word#tag" is not a hashtag.
-private val HASHTAG = Regex("""(?<![A-Za-z0-9_/-])#([A-Za-z0-9_/-]+)""")
-
-private fun extractHashtags(body: String, out: MutableList<String>) {
-    for (line in body.lines()) {
-        if (isHeadingLine(line)) continue
-        for (match in HASHTAG.findAll(line)) {
-            val tag = match.groupValues[1]
-            if (!tag.all { it in '0'..'9' }) out.add(tag) // ignore pure numbers like "#1"
-        }
-    }
-}
-
-/** A Markdown heading: 1–6 leading '#' immediately followed by a space. */
-private fun isHeadingLine(line: String): Boolean {
-    val s = line.trimStart()
-    val hashes = s.takeWhile { it == '#' }.length
-    return hashes in 1..6 && s.length > hashes && s[hashes] == ' '
-}
+/** The one preview rule: the first three lines that are not blank, headings or tag lines, up to 180 characters. */
+fun previewOf(body: String): String =
+    body.lines()
+        .filter { it.isNotBlank() && !Hashtags.isHeading(it) && !Hashtags.isTagLine(it) }
+        .take(3)
+        .joinToString(" ") { it.trim() }
+        .take(180)

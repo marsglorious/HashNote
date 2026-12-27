@@ -9,14 +9,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Tree-aware note store. The on-disk source of truth is the folder the user picked;
- * we mirror everything we know into a SQLite index (see [SearchIndex]) that doubles as a
- * startup cache — so the list can render instantly from the index while a background file
- * scan refreshes the tree structure.
- *
- * Folders are derived from the file walk only — never persisted into the index — so the
- * index continues to deal only in flat notes (each note carries its `parent` path string,
- * which is enough to rebuild the tree on the Kotlin side).
+ * Every note-file operation (docs/PLAN.md §1, §4, §5). The files in the chosen folder are the
+ * truth; [index] is kept in step with every change here, and re-reads files changed elsewhere.
+ * Changes run one at a time under [fileMutex] and never overwrite an existing file.
  */
 open class NoteRepository(
     private val ctx: Context,
@@ -26,96 +21,57 @@ open class NoteRepository(
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val cpu: CoroutineDispatcher = Dispatchers.Default,
 ) {
-    open val hasNativeIndex: Boolean get() = index != null
-
-    /** Serialises every note-file mutation so startup passes cannot race the editor autosave. */
     private val fileMutex = Mutex()
 
-    /** Instant — pulls whatever is currently cached in the FTS index. May be stale. */
-    suspend fun cachedNotes(limit: Int = 20000): List<Note> = withContext(io) {
-        if (index == null) return@withContext emptyList()
-        runCatching {
-            index.allSorted(limit.toUInt()).map { meta ->
-                Note.fromMeta(meta).let { it.copy(preview = stripFrontmatter(it.preview)) }
-            }
-        }.getOrDefault(emptyList())
+    /** Every note-file change runs here: one at a time, off the main thread. */
+    private suspend fun <T> locked(block: suspend () -> T): T = fileMutex.withLock { withContext(io) { block() } }
+
+    /** The notes as last indexed, for an instant list at start-up. May be stale until [refreshTree]. */
+    suspend fun cachedNotes(): List<Note> = withContext(io) {
+        runCatching { index?.all() }.getOrNull().orEmpty().sortedWith(stableDisplayDesc)
     }
 
-    /** Walk the file tree, refresh the FTS index, return (notes, folders). */
+    /**
+     * Walk the folder: every note file (title, folder, file time) and every folder. Index rows are
+     * dropped only for files that no longer exist on disk, so a rename during the walk cannot lose a note.
+     */
     open suspend fun refreshTree(): TreeSnapshot = withContext(io) {
         val root = fs.getRootFile() ?: return@withContext TreeSnapshot.EMPTY
         val notes = mutableListOf<Note>()
         val folders = mutableListOf<FolderInfo>()
-        val alivePaths = mutableListOf<String>()
-        walk(root, rootPath = root.absolutePath, notes = notes, folders = folders, alivePaths = alivePaths)
-        if (index != null) runCatching { index.retain(alivePaths) }
-        TreeSnapshot(notes = notes.sortedWith(stableDisplayDesc), folders = folders)
+        walk(root, notes, folders, depth = 0)
+        val idx = index
+        if (idx != null) runCatching {
+            val alive = notes.mapTo(HashSet()) { it.path }
+            for (p in idx.paths()) if (p !in alive && !File(p).exists()) idx.delete(p)
+        }
+        TreeSnapshot(notes.sortedWith(stableDisplayDesc), folders)
     }
 
-    /** Locate the trash folder by either current or legacy name. Does not create. */
+    private fun walk(dir: File, notes: MutableList<Note>, folders: MutableList<FolderInfo>, depth: Int) {
+        for (f in dir.listFiles().orEmpty()) {
+            if (f.isDirectory) {
+                if (f.name == TRASH_FOLDER_NAME || f.name == TRASH_FOLDER_LEGACY || f.name.startsWith(".")) continue
+                val before = notes.size
+                val at = folders.size
+                walk(f, notes, folders, depth + 1)
+                // An image folder with no notes in it is not shown as a folder.
+                if (f.name.equals(ATTACHMENTS, ignoreCase = true) && notes.size == before) continue
+                folders.add(at, FolderInfo(f.absolutePath, dir.absolutePath, f.name, depth))
+            } else if (f.isFile && isNoteFile(f.name)) {
+                notes += Note(f.absolutePath, dir.absolutePath, titleFromFileName(f.name), "", f.lastModified(), 0L, emptyList(), null)
+            }
+        }
+    }
+
     private fun findTrashFolder(root: File): File? =
-        (File(root, TRASH_FOLDER_NAME).takeIf { it.isDirectory }
-            ?: File(root, TRASH_FOLDER_LEGACY).takeIf { it.isDirectory })
+        File(root, TRASH_FOLDER_NAME).takeIf { it.isDirectory } ?: File(root, TRASH_FOLDER_LEGACY).takeIf { it.isDirectory }
 
     open suspend fun refreshTrash(): List<Note> = withContext(io) {
-        val root = fs.getRootFile() ?: return@withContext emptyList()
-        val trash = findTrashFolder(root) ?: return@withContext emptyList()
-        val notes = mutableListOf<Note>()
-        for (doc in trash.listFiles() ?: emptyArray()) {
-            if (!doc.isFile || !isNoteFile(doc.name)) continue
-            val fileName = doc.name
-            val mtime = doc.lastModified()
-            notes += Note(
-                path = doc.absolutePath,
-                parent = trash.absolutePath,
-                title = titleFromFileName(fileName),
-                preview = "",
-                modifiedMillis = mtime,
-                createdMillis = 0L,
-                tags = emptyList(),
-                label = null,
-            )
-        }
-        notes.sortedWith(stableDisplayDesc)
-    }
-
-    private fun walk(
-        dir: File,
-        rootPath: String,
-        notes: MutableList<Note>,
-        folders: MutableList<FolderInfo>,
-        alivePaths: MutableList<String>,
-        depth: Int = 0,
-    ) {
-        for (doc in dir.listFiles() ?: emptyArray()) {
-            // Skip the trash folder (current or legacy name) and anything hidden.
-            if (doc.isDirectory) {
-                val n = doc.name
-                if (n == TRASH_FOLDER_NAME || n == TRASH_FOLDER_LEGACY) continue
-                if (n.startsWith(".")) continue
-            }
-            if (doc.isDirectory) {
-                folders += FolderInfo(
-                    path = doc.absolutePath,
-                    parent = dir.absolutePath,
-                    name = doc.name,
-                    depth = depth,
-                )
-                walk(doc, rootPath, notes, folders, alivePaths, depth + 1)
-            } else if (doc.isFile && isNoteFile(doc.name)) {
-                val fileName = doc.name
-                val titleFromName = titleFromFileName(fileName)
-                val path = doc.absolutePath
-                val parent = dir.absolutePath
-                val mtime = doc.lastModified()
-                notes += Note(
-                    path = path, parent = parent, title = titleFromName,
-                    preview = "", modifiedMillis = mtime, createdMillis = 0L,
-                    tags = emptyList(), label = null,
-                )
-                alivePaths += path
-            }
-        }
+        val trash = fs.getRootFile()?.let { findTrashFolder(it) } ?: return@withContext emptyList()
+        trash.listFiles().orEmpty().filter { it.isFile && isNoteFile(it.name) }
+            .map { Note(it.absolutePath, trash.absolutePath, titleFromFileName(it.name), "", it.lastModified(), 0L, emptyList(), null) }
+            .sortedWith(stableDisplayDesc)
     }
 
     /**
@@ -144,111 +100,30 @@ open class NoteRepository(
         )
     }
 
-    open suspend fun read(path: String): String? = withContext(io) {
-        fs.readTextOrNull(path)
-    }
+    open suspend fun read(path: String): String? = withContext(io) { fs.readTextOrNull(path) }
 
-    /**
-     * Read a single note's body, extract its metadata, upsert the FTS index, and return
-     * an enriched copy with preview/tags/label populated.
-     */
-    open suspend fun enrichOne(note: Note): Note? = withContext(io) {
-        val text = fs.readTextOrNull(note.path) ?: return@withContext null
-        val fileName = File(note.path).name
-        val meta = runCatching {
-            extractMeta(note.path, note.parent, fileName, text, note.modifiedMillis)
-        }.getOrNull() ?: return@withContext null
-        val effectiveCreated = resolveCreatedMillis(meta.createdMillis, note.createdMillis, note.path)
-        val idx = index
-        if (idx != null) {
-            runCatching {
-                idx.upsert(meta.path, meta.parent, note.title, text, meta.label, meta.tags,
-                           meta.modifiedMillis, effectiveCreated)
-            }
-        }
-        val cleanPreview = stripFrontmatter(meta.preview)
-        Note.fromMeta(meta).copy(title = note.title, preview = cleanPreview, createdMillis = effectiveCreated)
-    }
+    /** Read a note's file into the list and the index. [knownCreated] keeps an already known created date. */
+    open suspend fun readNote(path: String, knownCreated: Long = 0L): Note? = locked { indexFile(File(path), knownCreated) }
 
-    private fun stripFrontmatter(s: String): String {
-        if (!s.startsWith("---")) return s
-        val close = s.indexOf("\n---", startIndex = 3)
-        if (close < 0) return s
-        val after = close + 4
-        val rest = if (after < s.length && s[after] == '\n') s.substring(after + 1) else s.substring(after)
-        return rest.trimStart()
-    }
-
-    /**
-     * Write [text] to [path]. Returns true on success.
-     * [existingCreatedMillis] preserves the note's creation date across edits — callers
-     * should pass the in-memory note's createdMillis so it is never reset to 0 by the
-     * FTS upsert when the file has no frontmatter `created` field.
-     */
-    open suspend fun write(
-        path: String,
-        parent: String,
-        text: String,
-        existingCreatedMillis: Long = 0L,
-    ): Boolean = fileMutex.withLock {
-        withContext(io) { writeBody(path, parent, text, existingCreatedMillis) }
-    }
-
-    /**
-     * Read-modify-write under [fileMutex]. Does not bump mtime when [transform]
-     * returns the text already on disk.
-     */
-    open suspend fun rewriteIfChanged(
-        path: String,
-        parent: String,
-        existingCreatedMillis: Long,
-        transform: (String) -> String,
-    ): Boolean = fileMutex.withLock {
-        withContext(io) {
-            val body = fs.readTextOrNull(path) ?: return@withContext false
-            val updated = transform(body)
-            if (updated == body) return@withContext false
-            return@withContext writeBody(path, parent, updated, existingCreatedMillis)
-        }
-    }
-
-    private fun writeBody(
-        path: String,
-        parent: String,
-        text: String,
-        existingCreatedMillis: Long,
-    ): Boolean {
-        val ok = fs.writeText(path, text)
-        if (!ok) return false
-        val idx = index
-        if (idx != null) {
-            runCatching {
-                val fileName = File(path).name
-                val meta = extractMeta(path, parent, fileName, text, System.currentTimeMillis())
-                val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, path)
-                // List title is the filename. The index stores the same title so search matches the list.
-                idx.upsert(meta.path, meta.parent, titleFromFileName(fileName), text, meta.label, meta.tags,
-                           meta.modifiedMillis, effectiveCreated)
-            }
-        }
-        return true
+    /** Write [text] to the note at [path] and index it. */
+    open suspend fun write(path: String, parent: String, text: String, existingCreatedMillis: Long = 0L): Boolean = locked {
+        if (!fs.writeText(path, text)) return@locked false
+        indexFile(File(path), existingCreatedMillis, text)
+        true
     }
 
     open suspend fun copyImageToAttachments(uri: android.net.Uri, noteParentPath: String): String? =
         withContext(io) { fs.copyUriToAttachments(uri, noteParentPath) }
 
-    open suspend fun setRating(path: String, parent: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean =
-        fileMutex.withLock {
-            withContext(io) {
-                val text = fs.readTextOrNull(path) ?: return@withContext false
-                val updated = applyRatingToBody(text, rating)
-                if (updated == text) return@withContext true
-                return@withContext writeBody(path, parent, updated, existingCreatedMillis)
-            }
-        }
-
-    /** Every note-file change runs here: one at a time, off the main thread. */
-    private suspend fun <T> locked(block: suspend () -> T): T = fileMutex.withLock { withContext(io) { block() } }
+    /** Set (or clear) the rating tag of a note that is not open. No write when it is already set. */
+    open suspend fun setRating(path: String, rating: NoteRating?, existingCreatedMillis: Long = 0L): Boolean = locked {
+        val text = fs.readTextOrNull(path) ?: return@locked false
+        val updated = applyRatingToBody(text, rating)
+        if (updated == text) return@locked true
+        if (!fs.writeText(path, updated)) return@locked false
+        indexFile(File(path), existingCreatedMillis, updated)
+        true
+    }
 
     /** Make an empty "Untitled.md" ("Untitled 2.md", …) in [parentFolder] or the root. */
     open suspend fun create(parentFolder: String?): Pair<String, String>? = locked {
@@ -301,8 +176,7 @@ open class NoteRepository(
 
     /** Permanently delete every note in the trash folder. Returns the number removed. */
     open suspend fun emptyTrash(): Int = locked {
-        val root = fs.getRootFile() ?: return@locked 0
-        val trash = findTrashFolder(root) ?: return@locked 0
+        val trash = fs.getRootFile()?.let { findTrashFolder(it) } ?: return@locked 0
         trash.listFiles().orEmpty().count { it.isFile && fs.deleteFile(it.absolutePath) }
     }
 
@@ -323,23 +197,24 @@ open class NoteRepository(
         renamed.absolutePath
     }
 
-    /** Read [file] and store it in the index. */
-    private fun indexFile(file: File, existingCreated: Long) {
-        val idx = index ?: return
-        val text = fs.readTextOrNull(file.absolutePath) ?: return
-        val meta = extractMeta(file.absolutePath, file.parent ?: "", file.name, text, file.lastModified())
-        runCatching {
-            idx.upsert(meta.path, meta.parent, titleFromFileName(file.name), text, meta.label, meta.tags,
-                meta.modifiedMillis, resolveCreatedMillis(meta.createdMillis, existingCreated, file.absolutePath))
-        }
+    /** Make a folder in the notes folder. Null when it already exists or cannot be made. */
+    open suspend fun createFolder(name: String): String? = locked {
+        val root = fs.getRootFile() ?: return@locked null
+        val dir = File(root, sanitizeFileName(name, fallback = "Folder"))
+        if (dir.exists()) null else fs.ensureSubfolder(root, dir.name)?.absolutePath
     }
 
-    /** Create a folder under the root, returning its path string for optimistic UI updates. */
-    suspend fun createFolderReturningUri(name: String): String? = withContext(io) {
-        val root = fs.getRootFile() ?: return@withContext null
-        val safe = sanitizeFileName(name, fallback = "Folder")
-        if (File(root, safe).exists()) return@withContext null
-        fs.ensureSubfolder(root, safe)?.absolutePath
+    /** Read [file] (unless its [text] is given) and store it in the index. Returns it as a list note. */
+    private fun indexFile(file: File, knownCreated: Long, text: String? = null): Note? {
+        val body = text ?: fs.readTextOrNull(file.absolutePath) ?: return null
+        val meta = extractMeta(file.absolutePath, file.parent ?: "", file.name, body, file.lastModified())
+        val note = meta.copy(createdMillis = resolveCreatedMillis(meta.createdMillis, knownCreated, file.absolutePath))
+        runCatching { index?.upsert(note, body) }
+        return note
+    }
+
+    private companion object {
+        const val ATTACHMENTS = "attachments"
     }
 }
 
@@ -363,7 +238,7 @@ internal fun isNoteFile(name: String) =
  * Pick the best creation timestamp for a note's FTS entry.
  * Priority: frontmatter `created` > caller-supplied existing value > file birth time.
  * Extracting this as a named function makes it directly testable — without it,
- * a regression in write() or enrichOne() silently resets the displayed date to mtime.
+ * a regression in write() or readNote() silently resets the displayed date to mtime.
  */
 internal fun resolveCreatedMillis(metaCreated: Long, existingCreated: Long, filePath: String): Long = when {
     metaCreated > 0L -> metaCreated
@@ -436,29 +311,10 @@ internal fun foldersFromNotes(notes: List<Note>, rootPath: String): List<FolderI
     }.sortedBy { it.path }
 }
 
-private val RATING_ALT = NoteRating.entries.joinToString("|") { it.key }
-private val RATING_STANDALONE_PATTERN = Regex("^#($RATING_ALT)$", RegexOption.IGNORE_CASE)
-private val RATING_TOKEN_PATTERN = Regex("""(?<![A-Za-z0-9_/-])#($RATING_ALT)(?![A-Za-z0-9_/-])""", RegexOption.IGNORE_CASE)
-
-/**
- * Apply or remove a rating hashtag in a note body.
- * Removes all existing rating hashtags (standalone lines and inline tokens, case-insensitive),
- * then appends the new rating at the bottom — or returns the cleaned body if rating is null.
- */
+/** Set or clear the rating tag (#junk/#low/#medium/#good): any old rating tag is removed first. */
 internal fun applyRatingToBody(text: String, rating: NoteRating?): String {
-    val standalonePattern = RATING_STANDALONE_PATTERN
-    val tokenPattern = RATING_TOKEN_PATTERN
-    val lines = text.trimEnd().lines()
-        .filter { !it.trim().matches(standalonePattern) }
-    val cleaned = lines.joinToString("\n")
-        .replace(tokenPattern, "")
-        .lines().map { it.trimEnd() }.joinToString("\n")
-        .trimEnd()
-    return when {
-        rating == null -> cleaned
-        cleaned.isEmpty() -> "#${rating.key}"
-        else -> "$cleaned\n\n#${rating.key}"
-    }
+    val cleaned = Hashtags.remove(text, NoteRating.entries.map { it.key })
+    return if (rating == null) cleaned else Hashtags.append(cleaned, rating.key)
 }
 
 data class FolderInfo(

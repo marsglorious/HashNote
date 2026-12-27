@@ -18,7 +18,6 @@ import com.marsglorious.hashnote.viewmodel.EditorMode
 import com.marsglorious.hashnote.viewmodel.Screen
 import com.marsglorious.hashnote.viewmodel.SortMode
 import com.marsglorious.hashnote.viewmodel.UiState
-import com.marsglorious.hashnote.viewmodel.noteNeedsEnrichment
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -158,7 +157,7 @@ class SelfTestRunner(
         }
         case("Storage", "Restore from trash when the name is taken keeps both") {
             s.put("Plan.md", "old plan", OLD); s.load()
-            val n = s.note("Plan.md"); main { s.vm.deleteToTrash(n.path, n.parent) }; s.idle()
+            val n = s.note("Plan.md"); main { s.vm.deleteToTrash(n.path) }; s.idle()
             s.put("Plan.md", "new plan", OLD + 1000); main { s.vm.refreshTree() }; s.idle()
             main { s.vm.restoreFromTrash(File(s.dir, "Trash/Plan.md").absolutePath) }; s.idle()
             val bodies = s.dir.walk().filter { it.isFile && it.name.startsWith("Plan") && it.parentFile?.name != "Trash" }
@@ -168,23 +167,23 @@ class SelfTestRunner(
         case("Storage", "Move into a folder that has the same name keeps both") {
             s.put("Ideas.md", "root ideas", OLD); s.put("Work/Ideas.md", "work ideas", OLD); s.load()
             val n = s.note("Ideas.md")
-            main { s.vm.startMove(n.path, n.parent); s.vm.completeFolderPicker(s.f("Work").absolutePath) }; s.idle()
+            main { s.vm.startMove(n.path); s.vm.completeFolderPicker(s.f("Work").absolutePath) }; s.idle()
             val bodies = s.dir.walk().filter { it.isFile && it.name.startsWith("Ideas") }.map { it.readText() }.toList()
             expect(listOf("root ideas", "work ideas"), bodies.sorted())
         }
         case("Storage", "Trashing two notes with the same name keeps both in Trash") {
             s.put("Todo.md", "first todo", OLD); s.put("Errands/Todo.md", "errand todo", OLD); s.load()
             for (rel in listOf("Todo.md", "Errands/Todo.md")) {
-                val n = s.note(rel); main { s.vm.deleteToTrash(n.path, n.parent) }; s.idle()
+                val n = s.note(rel); main { s.vm.deleteToTrash(n.path) }; s.idle()
             }
             val trashed = s.f("Trash").listFiles()!!.filter { it.name.startsWith("Todo") }.map { it.readText() }.sorted()
             expect(listOf("errand todo", "first todo"), trashed)
         }
-        case("Storage", "Note edited outside the app shows its new text after refresh",
-            known = "External edits keep the old preview/tags in the list and the old text in search") {
+        case("Storage", "Note edited outside the app shows its new text after refresh") {
             s.put("Sync.md", "old words", OLD); s.load()
             s.put("Sync.md", "fresh words", OLD + 60_000); main { s.vm.refreshTree() }; s.idle()
             check(s.note("Sync.md").preview.contains("fresh")) { "preview still: ${s.note("Sync.md").preview}" }
+            expect(listOf("Sync"), s.search("fresh")); expect(emptyList<String>(), s.search("old words")); main { s.vm.setQuery("") }; s.idle()
         }
     }
 
@@ -247,7 +246,7 @@ class SelfTestRunner(
         }
         case("Saving", "Trash and restore round trip") {
             s.put("G.md", "keep me", OLD); s.load()
-            val n = s.note("G.md"); main { s.vm.deleteToTrash(n.path, n.parent) }; s.idle()
+            val n = s.note("G.md"); main { s.vm.deleteToTrash(n.path) }; s.idle()
             check(!s.f("G.md").exists() && s.f("Trash/G.md").exists())
             main { s.vm.restoreFromTrash(s.f("Trash/G.md").absolutePath) }; s.idle()
             expect("keep me", s.f("G.md").readText())
@@ -346,7 +345,7 @@ class SelfTestRunner(
         case("Timing $n", "Cold start (first launch: walk folder + index every note)") {
             val ms = msOf {
                 main { s.vm.refreshTree() }
-                s.await("all $n indexed", timeoutMs = 600_000) { st -> st.tree.notes.size == n && st.tree.notes.none { noteNeedsEnrichment(it) } }
+                s.await("all $n indexed", timeoutMs = 600_000) { st -> st.tree.notes.size == n && st.tree.notes.none { it.createdMillis == 0L } }
             }
             time("cold start", n, ms)
         }
@@ -410,7 +409,7 @@ class SelfTestRunner(
         val s = stack("ui-$n")
         withContext(Dispatchers.IO) { for (i in 0 until n) s.put("Note $i.md", body(i), OLD + i * 1000L) }
         s.start()
-        s.await("all indexed", 600_000) { st -> st.tree.notes.size == n && st.tree.notes.none { noteNeedsEnrichment(it) } }
+        s.await("all indexed", 600_000) { st -> st.tree.notes.size == n && st.tree.notes.none { it.createdMillis == 0L } }
         case("Real screens", "Show the note list with $n notes") {
             val ms = msOf { ui.host(s.vm); ui.frames(2) }
             time("list first frame", n, ms)

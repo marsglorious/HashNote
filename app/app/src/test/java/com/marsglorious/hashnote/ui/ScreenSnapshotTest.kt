@@ -45,7 +45,7 @@ import com.marsglorious.hashnote.viewmodel.HashtagSuggestion
 import com.marsglorious.hashnote.viewmodel.ListViewMode
 import com.marsglorious.hashnote.viewmodel.Screen
 import com.marsglorious.hashnote.viewmodel.UiState
-import com.marsglorious.hashnote.viewmodel.UpdateInfo
+import com.marsglorious.hashnote.update.UpdateInfo
 import org.junit.Rule
 import org.junit.Test
 

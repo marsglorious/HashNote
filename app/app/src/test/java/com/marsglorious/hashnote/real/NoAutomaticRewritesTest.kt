@@ -30,7 +30,7 @@ class NoAutomaticRewritesTest : RealStackTest() {
         repeat(3) {
             val vm = newVm(); vm.bootstrap(app); advanceUntilIdle()
             Thread.sleep(200); advanceUntilIdle()
-            assertTrue("the index is built", index.allSorted(100u).any { it.path == file("A.md").absolutePath })
+            assertTrue("the index is built", index.all().any { it.path == file("A.md").absolutePath })
             kill(vm); restartStack()
         }
         assertEquals(0, fs.writes.get())

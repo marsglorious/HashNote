@@ -1,24 +1,23 @@
 package com.marsglorious.hashnote.data
 
 import android.content.ContentValues
-import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 
 /**
- * Persistent note index + startup cache, backed by Android's bundled SQLite. Kotlin port of
- * the former Rust `index.rs` (which used rusqlite + FTS5). Search is scored in Kotlin over
- * the stored bodies rather than via FTS, so there are no SQLite-version / FTS availability
- * concerns across Android releases — for a personal note corpus this is instant.
- *
- * All access is serialised (`@Synchronized`); SQLiteDatabase is itself thread-safe, but this
- * mirrors the single-connection mutex the Rust version used and keeps [retain] atomic.
+ * The search index and start-up cache (docs/PLAN.md §1, §5): one row per note, built from the
+ * note files and rebuilt whenever its layout changes. It never holds anything that is not in
+ * the files. `modified` is the file's own time, so a file changed elsewhere is noticed.
+ * All access is serialised.
  */
 class SearchIndex(dbPath: String) {
 
-    private val db: SQLiteDatabase =
-        SQLiteDatabase.openOrCreateDatabase(dbPath, null)
+    private val db: SQLiteDatabase = SQLiteDatabase.openOrCreateDatabase(dbPath, null)
 
     init {
+        if (db.version != VERSION) {
+            db.execSQL("DROP TABLE IF EXISTS notes")
+            db.version = VERSION
+        }
         db.execSQL(
             """
             CREATE TABLE IF NOT EXISTS notes (
@@ -26,40 +25,30 @@ class SearchIndex(dbPath: String) {
                 parent   TEXT,
                 title    TEXT,
                 body     TEXT,
+                preview  TEXT,
                 label    TEXT,
                 tags     TEXT,
                 modified INTEGER,
-                created  INTEGER,
-                rating   TEXT
+                created  INTEGER
             )
             """.trimIndent()
         )
-        // Migrate existing databases that predate the rating column.
-        runCatching { db.execSQL("ALTER TABLE notes ADD COLUMN rating TEXT") }
     }
 
     @Synchronized
-    fun upsert(
-        path: String,
-        parent: String,
-        title: String,
-        body: String,
-        label: String?,
-        tags: List<String>,
-        modifiedMillis: Long,
-        createdMillis: Long,
-    ) {
+    fun upsert(note: Note, body: String) {
         val values = ContentValues().apply {
-            put("path", path)
-            put("parent", parent)
-            put("title", title)
+            put("path", note.path)
+            put("parent", note.parent)
+            put("title", note.title)
             put("body", body)
-            put("label", label)
-            put("tags", tags.joinToString(" "))
-            put("modified", modifiedMillis)
-            put("created", createdMillis)
+            put("preview", note.preview)
+            put("label", note.label)
+            put("tags", note.tags.joinToString(" "))
+            put("modified", note.modifiedMillis)
+            put("created", note.createdMillis)
         }
-        db.replace("notes", null, values) // INSERT OR REPLACE keyed on path
+        db.replace("notes", null, values)
     }
 
     /** A note moved or was renamed: keep its row (body, dates) under the new path. */
@@ -75,17 +64,24 @@ class SearchIndex(dbPath: String) {
         db.delete("notes", "path = ?", arrayOf(path))
     }
 
-    /** Cache read for instant startup: newest first (front-matter `created` wins, else mtime). */
+    /** Every note, for the instant list at start-up. */
     @Synchronized
-    fun allSorted(limit: UInt): List<NoteMeta> {
-        db.rawQuery(
-            "SELECT path, parent, title, substr(body, 1, 180), modified, created, tags, label " +
-                "FROM notes ORDER BY COALESCE(NULLIF(created, 0), modified) DESC LIMIT ?",
-            arrayOf(limit.toString()),
-        ).use { c ->
-            return buildList { while (c.moveToNext()) add(readMeta(c)) }
+    fun all(): List<Note> =
+        db.rawQuery("SELECT path, parent, title, preview, modified, created, tags, label FROM notes", null).use { c ->
+            buildList {
+                while (c.moveToNext()) add(
+                    Note(
+                        path = c.getString(0) ?: "", parent = c.getString(1) ?: "", title = c.getString(2) ?: "",
+                        preview = c.getString(3) ?: "", modifiedMillis = c.getLong(4), createdMillis = c.getLong(5),
+                        tags = splitTags(c.getString(6)), label = c.getString(7),
+                    )
+                )
+            }
         }
-    }
+
+    @Synchronized
+    fun paths(): List<String> =
+        db.rawQuery("SELECT path FROM notes", null).use { c -> buildList { while (c.moveToNext()) add(c.getString(0)) } }
 
     /**
      * Hand every note that could contain all [words] to [each] (path, tags, body). The SQL LIKE
@@ -105,42 +101,15 @@ class SearchIndex(dbPath: String) {
         }
     }
 
-    /** Drop every note whose path isn't in [alivePaths] — keeps the index in sync with disk. */
-    @Synchronized
-    fun retain(alivePaths: List<String>) {
-        db.execSQL("CREATE TEMP TABLE IF NOT EXISTS keep(path TEXT PRIMARY KEY)")
-        db.execSQL("DELETE FROM keep")
-        db.beginTransaction()
-        try {
-            val stmt = db.compileStatement("INSERT OR IGNORE INTO keep(path) VALUES (?)")
-            for (p in alivePaths) {
-                stmt.bindString(1, p)
-                stmt.executeInsert()
-                stmt.clearBindings()
-            }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-        db.delete("notes", "path NOT IN (SELECT path FROM keep)", null)
-    }
-
     /** Close the connection (tests and the self-test app open many short-lived indexes). */
     @Synchronized
     fun close() { db.close() }
 
-    // Column order: path, parent, title, preview, modified, created, tags, label
-    private fun readMeta(c: Cursor) = NoteMeta(
-        path = c.getString(0) ?: "",
-        parent = c.getString(1) ?: "",
-        title = c.getString(2) ?: "",
-        preview = c.getString(3) ?: "",
-        modifiedMillis = c.getLong(4),
-        createdMillis = c.getLong(5),
-        tags = splitTags(c.getString(6)),
-        label = c.getString(7),
-    )
-
     private fun splitTags(joined: String?): List<String> =
         joined?.split(' ')?.filter { it.isNotEmpty() } ?: emptyList()
+
+    private companion object {
+        /** Bump when the table changes; the index is then rebuilt from the files. */
+        const val VERSION = 2
+    }
 }

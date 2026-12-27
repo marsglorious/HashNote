@@ -1,7 +1,7 @@
 package com.marsglorious.hashnote
 
 import com.marsglorious.hashnote.data.AutoTags
-import com.marsglorious.hashnote.data.NoteMeta
+import com.marsglorious.hashnote.data.Hashtags
 import com.marsglorious.hashnote.data.extractMeta
 import com.marsglorious.hashnote.data.NoteSearch
 import com.marsglorious.hashnote.ui.editor.swipeCommitDelta
@@ -34,7 +34,7 @@ class CoreLogicTest {
             Second line.
         """.trimIndent()
         val m = extractMeta("/n/a.md", "/n", "a.md", text, 999L)
-        assertEquals("My Trip", m.title)
+        assertEquals("the list title is the file name", "a", m.title)
         assertEquals(listOf("japan", "travel"), m.tags)
         assertEquals("Journal", m.label)
         assertEquals(1_773_532_800_000L, m.createdMillis)
@@ -42,18 +42,32 @@ class CoreLogicTest {
     }
 
     @Test
-    fun extractMeta_modifiedOverrideWinsOverFileMtime() {
+    fun extractMeta_modifiedIsAlwaysTheFileTime() {
         val text = "---\nmodified: 2020-01-01\n---\nbody"
-        val m = extractMeta("/n/a.md", "/n", "a.md", text, 999L)
-        assertEquals(1_577_836_800_000L, m.modifiedMillis)
+        assertEquals(999L, extractMeta("/n/a.md", "/n", "a.md", text, 999L).modifiedMillis)
     }
 
     @Test
-    fun extractMeta_titleFallsBackToHeadingThenFirstLineThenFileName() {
-        assertEquals("Heading", extractMeta("/p/x.md", "/p", "x.md", "# Heading\nbody", 1).title)
-        assertEquals("Just text", extractMeta("/p/x.md", "/p", "x.md", "Just text\nmore", 1).title)
-        assertEquals("myfile", extractMeta("/p/myfile.md", "/p", "myfile.md", "", 1).title)
-        assertEquals("Untitled", extractMeta("/p/.md", "/p", ".md", "", 1).title)
+    fun extractMeta_previewSkipsHeadingsAndTagLines_keepsLinesStartingWithATag() {
+        val m = extractMeta("/p/x.md", "/p", "x.md", "# Heading\n\n#todo call Bob\nsecond\n\n#tag #line", 1)
+        assertEquals("#todo call Bob second", m.preview)
+        assertEquals(listOf("line", "tag", "todo"), m.tags)
+    }
+
+    @Test
+    fun hashtags_oneRuleForAccentsDigitsAndHeadings() {
+        assertEquals(listOf("café", "2024trip", "a/b"), Hashtags.find("#café #2024trip #1 #a/b"))
+        assertEquals(emptyList<String>(), Hashtags.find("# Heading\nword#notatag ##x http://x.com/#frag"))
+        assertTrue(Hashtags.isTagLine("#a  #b "))
+        assertFalse(Hashtags.isTagLine("#a and text"))
+    }
+
+    @Test
+    fun hashtags_appendAndRemoveOnlyTouchTagLines() {
+        assertEquals("text  \n\n#a", Hashtags.append("text  ", "a"))
+        assertEquals("text\n\n#a #b", Hashtags.append("text\n\n#a", "b"))
+        assertEquals("keep  \nPlan #x/y #homework", Hashtags.remove("keep  \nPlan #x #x/y #homework", listOf("x")))
+        assertEquals("text", Hashtags.remove("text\n\n#good\n", listOf("good")))
     }
 
     @Test

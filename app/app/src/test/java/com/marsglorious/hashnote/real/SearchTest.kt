@@ -154,14 +154,13 @@ class SearchTest : RealStackTest() {
         deep("Gone.md", "unique-word-xyz")
         val vm = newVm(); load(vm)
         val n = vm.note("Gone.md")
-        vm.deleteToTrash(n.path, n.parent); advanceUntilIdle()
+        vm.deleteToTrash(n.path); advanceUntilIdle()
         assertEquals(emptyList<String>(), search(vm, "unique-word-xyz"))
         vm.setQuery(""); advanceUntilIdle()
         vm.restoreFromTrash(file("Trash/Gone.md").absolutePath); advanceUntilIdle()
         assertEquals(listOf("Gone"), search(vm, "unique-word-xyz"))
     }
 
-    @KnownBug("The search index is never refreshed for notes changed outside the app: new words are not found, removed words still are")
     @Test fun staleIndex_externalEditIsSearchableAfterRefresh() = test {
         deep("Sync.md", "old-secret-word")
         val vm = newVm(); load(vm)
@@ -219,7 +218,7 @@ class SearchTest : RealStackTest() {
         val vm = newVm(); load(vm)
         search(vm, "apple")
         val n = vm.note("Apple.md")
-        vm.deleteToTrash(n.path, n.parent); runCurrent()
+        vm.deleteToTrash(n.path); runCurrent()
         assertEquals(listOf("Apple pie"), vm.visibleTitles())
     }
 

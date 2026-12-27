@@ -2,69 +2,49 @@ package com.marsglorious.hashnote.viewmodel
 
 import android.content.Context
 import androidx.compose.ui.text.TextRange
-import java.io.File
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.marsglorious.hashnote.App
 import com.marsglorious.hashnote.CrashReporter
+import com.marsglorious.hashnote.data.AutoTags
 import com.marsglorious.hashnote.data.FolderInfo
+import com.marsglorious.hashnote.data.FormatKind
+import com.marsglorious.hashnote.data.Hashtags
 import com.marsglorious.hashnote.data.MarkdownFormat
 import com.marsglorious.hashnote.data.Note
+import com.marsglorious.hashnote.data.NoteRating
 import com.marsglorious.hashnote.data.NoteRepository
 import com.marsglorious.hashnote.data.SearchHit
 import com.marsglorious.hashnote.data.TreeSnapshot
-import com.marsglorious.hashnote.data.extractMeta
-import com.marsglorious.hashnote.data.titleFromFileName
-import com.marsglorious.hashnote.data.stableDisplayDesc
-import com.marsglorious.hashnote.data.FormatKind
-import com.marsglorious.hashnote.data.AutoTags
-import com.marsglorious.hashnote.data.NoteRating
 import com.marsglorious.hashnote.data.applyRatingToBody
-import com.marsglorious.hashnote.update.UpdateUrls
-import kotlinx.coroutines.Dispatchers
+import com.marsglorious.hashnote.data.extractMeta
+import com.marsglorious.hashnote.data.foldersFromNotes
+import com.marsglorious.hashnote.data.titleFromFileName
+import com.marsglorious.hashnote.update.UpdateInfo
+import com.marsglorious.hashnote.update.Updater
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 
 enum class Screen { LIST, EDITOR, TRASH, SETTINGS }
-
-data class UpdateInfo(val version: String, val url: String)
 enum class ListViewMode { LIST, COLLAGE }
 enum class EditorMode { EDIT, RENDER }
-
-/**
- * A ranked hashtag suggestion for the picker.
- *
- * @param tag        the hashtag (without the leading '#'), in its most-recently-used casing
- * @param noteCount  how many notes in the tree already carry this tag
- * @param score      importance score for the current note (see [AppViewModel.rankHashtagSuggestions]):
- *                   combines how often the tag's words are mentioned here, how similar this note
- *                   is to the notes already tagged with it (shared vocabulary + comparable length),
- *                   plus the tag's popularity and recency.
- */
-data class HashtagSuggestion(
-    val tag: String,
-    val noteCount: Int,
-    val score: Int,
-    val scoreMentions: Int = 0,
-    val scoreOverlap: Int = 0,
-    val scoreLength: Int = 0,
-    val scoreGroup: Int = 0,
-    val scoreRecency: Int = 0,
-)
 
 /** How the note list is ordered. Pinned notes always sort first regardless of mode. */
 enum class SortMode(val label: String) {
@@ -74,97 +54,8 @@ enum class SortMode(val label: String) {
     TITLE_ASC("Title A–Z"),
 }
 
-/**
- * Whether a note needs its file content read during the enrich pass.
- * Notes need enrichment when their preview or createdMillis hasn't been populated yet.
- * The `createdMillis == 0L` check catches notes that have a cached preview from an older
- * app version that predates creation-date tracking — without it those notes are never
- * re-enriched and permanently show the wrong date.
- */
-internal fun noteNeedsEnrichment(note: Note): Boolean =
-    note.preview.isEmpty() || note.createdMillis == 0L
-
-/**
- * Merge one fresh-walk note with its cached counterpart.
- * The walk only provides path/title/mtime; everything else must be restored from cache.
- * A positive cached [Note.createdMillis] always wins over the walk's zero — it carries
- * either the frontmatter date or the file birth time read during a previous enrich pass.
- */
-internal fun mergeWalkNote(fresh: Note, cached: Note?): Note {
-    if (cached == null) return fresh
-    return fresh.copy(
-        // Filename is the list title (the editor title field renames the file).
-        // The walk just read that name. A cached content-derived title must not override it.
-        title = fresh.title.ifEmpty { cached.title },
-        preview = if (fresh.preview.isEmpty() && cached.preview.isNotEmpty()) cached.preview else fresh.preview,
-        tags = if (fresh.tags.isEmpty() && cached.tags.isNotEmpty()) cached.tags else fresh.tags,
-        label = fresh.label ?: cached.label,
-        createdMillis = if (cached.createdMillis > 0L) cached.createdMillis else fresh.createdMillis,
-    )
-}
-
-/**
- * Merge a directory walk with the in-memory tree.
- *
- * [pendingRemovals] hides paths the user just deleted or moved while the directory
- * listing can still be stale. A path is dropped from that set once a walk no longer
- * lists it, or when the file comes back with an mtime later than the removal (recreated).
- * [optimisticPaths] are notes or folders created in this session that the walk may not
- * list yet. Everything else missing from the walk is treated as deleted outside the app.
- */
-internal fun reconcileTree(
-    existing: TreeSnapshot,
-    fresh: TreeSnapshot,
-    pendingRemovals: MutableSet<String>,
-    pendingRemovalAt: MutableMap<String, Long>,
-    optimisticPaths: MutableSet<String>,
-): TreeSnapshot {
-    val existingNoteByPath = existing.notes.associateBy { it.path }
-    val existingFolderPaths = existing.folders.mapTo(HashSet()) { it.path }
-    val freshNoteByPath = fresh.notes.associateBy { it.path }
-    val freshAllPaths = HashSet<String>(fresh.notes.size + fresh.folders.size)
-    fresh.notes.mapTo(freshAllPaths) { it.path }
-    fresh.folders.mapTo(freshAllPaths) { it.path }
-
-    val recreated = pendingRemovals.filter { path ->
-        val removedAt = pendingRemovalAt[path] ?: return@filter false
-        val seen = freshNoteByPath[path] ?: return@filter false
-        seen.modifiedMillis > removedAt + 1_000L
-    }
-    if (recreated.isNotEmpty()) pendingRemovals.removeAll(recreated.toSet())
-    optimisticPaths.removeAll { it in freshAllPaths }
-
-    val freshNotes = fresh.notes.filter { it.path !in pendingRemovals }
-    val freshFolders = fresh.folders.filter { it.path !in pendingRemovals }
-    val confirmedGone = pendingRemovals.filter { path ->
-        path !in freshAllPaths && path !in existingNoteByPath && path !in existingFolderPaths
-    }
-    if (confirmedGone.isNotEmpty()) pendingRemovals.removeAll(confirmedGone.toSet())
-    pendingRemovalAt.keys.retainAll(pendingRemovals)
-
-    val freshNotePaths = freshNotes.mapTo(HashSet()) { it.path }
-    val freshFolderPaths = freshFolders.mapTo(HashSet()) { it.path }
-    val extraNotes = existing.notes.filter {
-        it.path !in freshNotePaths &&
-            it.path !in pendingRemovals &&
-            !it.path.startsWith("content://") &&
-            it.path in optimisticPaths
-    }
-    val extraFolders = existing.folders.filter {
-        it.path !in freshFolderPaths && it.path !in pendingRemovals && it.path in optimisticPaths
-    }
-    return TreeSnapshot(
-        notes = (freshNotes.map { mergeWalkNote(it, existingNoteByPath[it.path]) } + extraNotes)
-            .sortedWith(stableDisplayDesc),
-        folders = freshFolders + extraFolders,
-    )
-}
-
-/** Pinned-first, then the selected sort. Shared by the list screen's row builder. */
+/** Pinned first, then the chosen order; the path breaks ties so the order never jumps. */
 fun noteComparator(sortMode: SortMode, pinned: Set<String>): Comparator<Note> {
-    // path is unique and stable across restarts — use it as a final tiebreaker so that
-    // notes with equal primary sort keys (same-second timestamps, duplicate titles) always
-    // appear in the same order regardless of the SAF walk's non-deterministic enumeration.
     val pathTie = compareBy<Note> { it.path }
     val base: Comparator<Note> = when (sortMode) {
         SortMode.DATE_DESC     -> compareByDescending<Note> { it.displayMillis }.then(pathTie)
@@ -248,11 +139,14 @@ data class UiState(
 )
 
 sealed class FolderPickerTask {
-    data class Move(val noteUri: String, val noteParent: String) : FolderPickerTask()
-    data class Copy(val noteUri: String) : FolderPickerTask()
-    data class MoveMany(val paths: List<String>) : FolderPickerTask()
+    data class Move(val paths: List<String>) : FolderPickerTask()
+    data class Copy(val path: String) : FolderPickerTask()
 }
 
+/**
+ * Screen state and every user action (docs/PLAN.md §7). The list and the search are in the first
+ * half, the editor session and its one save routine in the second.
+ */
 class AppViewModel(
     private val app: App,
     private val repo: NoteRepository,
@@ -265,23 +159,18 @@ class AppViewModel(
     val uiState: StateFlow<UiState> = _ui.asStateFlow()
 
     /** One-shot (title, body) pairs for the system share sheet. Collected by MainActivity. */
-    private val _shareEvents = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 1)
-    val shareEvents: kotlinx.coroutines.flow.SharedFlow<Pair<String, String>> = _shareEvents
+    private val _shareEvents = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 1)
+    val shareEvents: SharedFlow<Pair<String, String>> = _shareEvents
 
     private val history = EditorHistory()
-
+    private val updater = Updater(app)
     private var refreshJob: Job? = null
-    private var enrichJob: Job? = null
+    private var readJob: Job? = null
     private var searchJob: Job? = null
-    // URIs the user has explicitly removed (deleted or moved) but the SAF walk may
-    // still surface for a short while due to provider listing cache. mergeSnapshot
-    // suppresses these so the deleted/moved note doesn't get resurrected into the UI.
-    private val pendingRemovals = java.util.Collections.synchronizedSet(HashSet<String>())
-    private val pendingRemovalAt = java.util.Collections.synchronizedMap(HashMap<String, Long>())
-    /** Just-created paths the directory walk may not list yet. */
-    private val optimisticPaths = java.util.Collections.synchronizedSet(HashSet<String>())
 
-
+    /** Bumped whenever the app adds, moves, renames or removes a note, so a folder walk that overlapped it is redone. */
+    private var pathVersion = 0
+    private fun pathsChanged() { pathVersion++ }
 
     init {
         // Any change to the notes while a query is active re-runs the search, so results never
@@ -293,205 +182,92 @@ class AppViewModel(
 
     private fun storagePermissionGranted(): Boolean {
         storagePermissionOverride?.let { return it() }
-        // Android 11+ (API 30+): need MANAGE_EXTERNAL_STORAGE to list generic files
-        // like .md via java.io.File. Without it, File.listFiles() on external storage
-        // silently omits non-media files under scoped storage rules.
+        // Android 11+: MANAGE_EXTERNAL_STORAGE is needed to list .md files with java.io.File.
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R)
             return android.os.Environment.isExternalStorageManager()
-        // Android 10 and below: WRITE_EXTERNAL_STORAGE with requestLegacyExternalStorage=true
-        // gives full storage access.
         return androidx.core.content.ContextCompat.checkSelfPermission(
             app, android.Manifest.permission.WRITE_EXTERNAL_STORAGE
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
     }
 
     fun bootstrap(@Suppress("UNUSED_PARAMETER") ctx: Context) {
-        com.marsglorious.hashnote.OrderDebugLogger.startRun(app)
         viewModelScope.launch {
             loadPersistedUiPrefs()
             val folderPath = repo.fs.getFolderPath()
-            val hasFolder = folderPath != null
-            // Permission is checked separately from hasFolder so the folder choice is
-            // remembered across restarts even when MANAGE_EXTERNAL_STORAGE hasn't been
-            // granted yet. Without this split, storagePermissionGranted() returning false
-            // would reset hasFolder = false every restart, forcing the user to re-pick.
-            val needsPermission = hasFolder && !storagePermissionGranted()
-            _ui.update { it.copy(hasFolder = hasFolder, needsManagePermission = needsPermission, folderKnown = true) }
-            if (!hasFolder || needsPermission) return@launch
-            loadNotesFromDiskAndCache(folderPath)
+            // The folder choice is remembered even while the permission is missing.
+            val needsPermission = folderPath != null && !storagePermissionGranted()
+            _ui.update { it.copy(hasFolder = folderPath != null, needsManagePermission = needsPermission, folderKnown = true) }
+            if (folderPath != null && !needsPermission) loadNotes(folderPath)
         }
         if (checkUpdatesOnStart) checkForUpdate()
     }
 
+    // ── updates ─────────────────────────────────────────────────────────────
+
     fun checkForUpdate() {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val conn = java.net.URL(UpdateUrls.LATEST_JSON)
-                    .openConnection() as javax.net.ssl.HttpsURLConnection
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 10_000
-                conn.instanceFollowRedirects = false
-                val code = conn.responseCode
-                if (code in 300..399) {
-                    android.util.Log.w("HashNote.updater", "checkForUpdate: refused redirect HTTP $code")
-                    return@launch
-                }
-                if (code != 200) {
-                    android.util.Log.w("HashNote.updater", "checkForUpdate: HTTP $code")
-                    return@launch
-                }
-                val text = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = org.json.JSONObject(text)
-                val versionCode = json.getInt("versionCode")
-                val version = json.getString("version")
-                val url = json.getString("url")
-                if (!UpdateUrls.isAllowedApkUrl(url)) {
-                    android.util.Log.w("HashNote.updater", "checkForUpdate: rejected url")
-                    return@launch
-                }
-                if (versionCode > com.marsglorious.hashnote.BuildConfig.VERSION_CODE) {
-                    _ui.update { it.copy(pendingUpdate = UpdateInfo(version, url)) }
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("HashNote.updater", "checkForUpdate failed: ${e.javaClass.simpleName}")
-            }
-        }
+        viewModelScope.launch { updater.check()?.let { u -> _ui.update { it.copy(pendingUpdate = u) } } }
     }
 
-    fun dismissUpdate() {
-        _ui.update { it.copy(pendingUpdate = null) }
-    }
+    fun dismissUpdate() { _ui.update { it.copy(pendingUpdate = null) } }
 
     fun downloadAndInstallUpdate() {
         val update = _ui.value.pendingUpdate ?: return
-        if (!UpdateUrls.isAllowedApkUrl(update.url)) {
-            android.util.Log.w("HashNote.updater", "downloadAndInstallUpdate: rejected url")
-            _ui.update { it.copy(pendingUpdate = null) }
-            return
-        }
         _ui.update { it.copy(isDownloadingUpdate = true) }
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val dm = app.getSystemService(android.app.DownloadManager::class.java)
-                val destFile = java.io.File(
-                    app.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS),
-                    "hashnote-update.apk",
-                )
-                if (destFile.exists()) destFile.delete()
-                val request = android.app.DownloadManager.Request(android.net.Uri.parse(update.url))
-                    .setTitle("HashNote ${update.version}")
-                    .setDescription("Downloading update…")
-                    .setDestinationInExternalFilesDir(
-                        app, android.os.Environment.DIRECTORY_DOWNLOADS, "hashnote-update.apk"
-                    )
-                    .setNotificationVisibility(
-                        android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
-                    )
-                val downloadId = dm.enqueue(request)
-                val query = android.app.DownloadManager.Query().setFilterById(downloadId)
-                while (true) {
-                    delay(1_000)
-                    val cursor = dm.query(query)
-                    if (!cursor.moveToFirst()) { cursor.close(); continue }
-                    val status = cursor.getInt(
-                        cursor.getColumnIndexOrThrow(android.app.DownloadManager.COLUMN_STATUS)
-                    )
-                    cursor.close()
-                    when (status) {
-                        android.app.DownloadManager.STATUS_SUCCESSFUL -> {
-                            _ui.update { it.copy(isDownloadingUpdate = false) }
-                            withContext(Dispatchers.Main) { launchInstaller(destFile) }
-                            return@launch
-                        }
-                        android.app.DownloadManager.STATUS_FAILED -> {
-                            _ui.update { it.copy(isDownloadingUpdate = false) }
-                            return@launch
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("HashNote.updater", "downloadAndInstallUpdate failed: ${e.message}")
-                _ui.update { it.copy(isDownloadingUpdate = false) }
-            }
+        viewModelScope.launch {
+            val ok = updater.downloadAndInstall(update)
+            _ui.update { it.copy(isDownloadingUpdate = false, pendingUpdate = if (ok) it.pendingUpdate else null) }
+            if (!ok) failed("The update could not be downloaded.")
         }
     }
 
-    private fun launchInstaller(apkFile: java.io.File) {
-        val uri = androidx.core.content.FileProvider.getUriForFile(
-            app, "${app.packageName}.fileprovider", apkFile
-        )
-        val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
-                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-        }
-        app.startActivity(intent)
-    }
+    // ── folder, settings ────────────────────────────────────────────────────
 
-    private suspend fun loadNotesFromDiskAndCache(folderPath: String) {
-        // Show database cache instantly. Filter out any legacy content:// URI paths that
-        // were stored before the migration to direct file access.
-        val cached = repo.cachedNotes().filter { !it.path.startsWith("content://") }
-        if (cached.isNotEmpty()) {
-            val folders = com.marsglorious.hashnote.data.foldersFromNotes(cached, folderPath)
-            _ui.update { s ->
-                val ordered = orderedVisible(cached, s, folders)
-                com.marsglorious.hashnote.OrderDebugLogger.snapshotCache(ordered, s.sortMode, s.pinned)
-                com.marsglorious.hashnote.OrderDebugLogger.snapshotCacheBetweenSession(ordered, app)
-                s.copy(
-                    tree = TreeSnapshot(notes = cached, folders = folders),
-                    visibleNotes = ordered,
-                )
-            }
-        }
+    /** Show the index cache at once, then walk the folder. */
+    private suspend fun loadNotes(folderPath: String) {
+        val cached = repo.cachedNotes()
+        if (cached.isNotEmpty()) setTree { TreeSnapshot(cached, foldersFromNotes(cached, folderPath)) }
         refreshTree()
     }
 
-    /** Called after the user grants MANAGE_EXTERNAL_STORAGE (or WRITE_EXTERNAL_STORAGE on
-     *  Android ≤10). Re-checks the permission and loads notes if now granted. */
+    /** Called after the user grants the storage permission. */
     fun onPermissionGranted() {
         if (!storagePermissionGranted()) return
         _ui.update { it.copy(needsManagePermission = false) }
-        viewModelScope.launch {
-            val folderPath = repo.fs.getFolderPath() ?: return@launch
-            loadNotesFromDiskAndCache(folderPath)
-        }
+        viewModelScope.launch { repo.fs.getFolderPath()?.let { loadNotes(it) } }
     }
 
     private suspend fun loadPersistedUiPrefs() {
-        val sort = repo.fs.getPref(PREF_SORT_MODE)?.let { v ->
-            SortMode.entries.firstOrNull { it.name == v }
-        } ?: SortMode.DATE_DESC
-        val listMode = repo.fs.getPref(PREF_LIST_MODE)?.let { v ->
-            ListViewMode.entries.firstOrNull { it.name == v }
-        } ?: ListViewMode.LIST
-        val expanded = repo.fs.getPref(PREF_EXPANDED)?.split('\n')?.filter { it.isNotBlank() }?.toSet()
-            ?: emptySet()
-        val pinned = repo.fs.getPref(PREF_PINNED)?.split('\n')?.filter { it.isNotBlank() }?.toSet()
-            ?: emptySet()
+        fun lines(v: String?) = v?.split('\n')?.filter { it.isNotBlank() }?.toSet() ?: emptySet()
+        val sort = repo.fs.getPref(PREF_SORT_MODE)?.let { v -> SortMode.entries.firstOrNull { it.name == v } } ?: SortMode.DATE_DESC
+        val listMode = repo.fs.getPref(PREF_LIST_MODE)?.let { v -> ListViewMode.entries.firstOrNull { it.name == v } } ?: ListViewMode.LIST
+        val expanded = lines(repo.fs.getPref(PREF_EXPANDED))
+        val pinned = lines(repo.fs.getPref(PREF_PINNED))
         val showLocation = repo.fs.getPref(PREF_SHOW_LOCATION) != "false"
         val showHashtagDetails = repo.fs.getPref(PREF_HASHTAG_SCORE_DETAILS) == "true"
-        val reservedTags = repo.fs.getPref(PREF_RESERVED_TAGS) != "false"  // default on
-        _ui.update { it.copy(sortMode = sort, listMode = listMode, expandedFolders = expanded,
-            pinned = pinned, showFileLocation = showLocation,
-            showHashtagScoreDetails = showHashtagDetails,
-            reservedLengthTagsEnabled = reservedTags) }
+        val shapeTags = repo.fs.getPref(PREF_RESERVED_TAGS) != "false"
+        _ui.update {
+            it.copy(sortMode = sort, listMode = listMode, expandedFolders = expanded, pinned = pinned,
+                showFileLocation = showLocation, showHashtagScoreDetails = showHashtagDetails,
+                reservedLengthTagsEnabled = shapeTags)
+        }
     }
+
+    private fun savePref(name: String, value: String) { viewModelScope.launch { repo.fs.setPref(name, value) } }
 
     fun setShowFileLocation(show: Boolean) {
         _ui.update { it.copy(showFileLocation = show) }
-        viewModelScope.launch { repo.fs.setPref(PREF_SHOW_LOCATION, show.toString()) }
+        savePref(PREF_SHOW_LOCATION, show.toString())
     }
 
     /** Shape tags on or off for future edits. No note is rewritten by this switch. */
     fun setReservedLengthTags(enabled: Boolean) {
         _ui.update { it.copy(reservedLengthTagsEnabled = enabled) }
-        viewModelScope.launch { repo.fs.setPref(PREF_RESERVED_TAGS, enabled.toString()) }
+        savePref(PREF_RESERVED_TAGS, enabled.toString())
     }
 
     fun setShowHashtagScoreDetails(show: Boolean) {
         _ui.update { it.copy(showHashtagScoreDetails = show) }
-        viewModelScope.launch { repo.fs.setPref(PREF_HASHTAG_SCORE_DETAILS, show.toString()) }
+        savePref(PREF_HASHTAG_SCORE_DETAILS, show.toString())
     }
 
     fun onFolderPicked(path: String) {
@@ -500,24 +276,14 @@ class AppViewModel(
             repo.fs.saveFolderPath(path)
             val needsPermission = !storagePermissionGranted()
             if (previous != null && previous != path) {
+                // A different folder: nothing of the old one may stay on screen.
                 hits = emptyList()
-                // Different folder — the old tree, expansion state, pins and pending
-                // removals all refer to paths under the previous root. Without this
-                // reset, mergeSnapshot preserves the old folder's notes as "optimistic
-                // entries" and the user sees both folders' notes interleaved.
-                synchronized(pendingRemovals) { pendingRemovals.clear() }
-                pendingRemovalAt.clear()
-                optimisticPaths.clear()
+                pathsChanged()
                 _ui.update { it.copy(
-                    hasFolder = true,
-                    needsManagePermission = needsPermission,
-                    tree = TreeSnapshot.EMPTY,
-                    visibleNotes = emptyList(),
-                    expandedFolders = emptySet(),
-                    searchHighlights = emptyMap(),
-                    query = "", searchedQuery = "",
-                    listScrollIndex = 0, listScrollOffset = 0,
-                    collageScrollIndex = 0, collageScrollOffset = 0,
+                    hasFolder = true, needsManagePermission = needsPermission,
+                    tree = TreeSnapshot.EMPTY, visibleNotes = emptyList(), expandedFolders = emptySet(),
+                    searchHighlights = emptyMap(), query = "", searchedQuery = "",
+                    listScrollIndex = 0, listScrollOffset = 0, collageScrollIndex = 0, collageScrollOffset = 0,
                 ) }
                 repo.fs.setPref(PREF_EXPANDED, "")
             } else {
@@ -527,26 +293,25 @@ class AppViewModel(
         }
     }
 
+    // ── the list (docs/PLAN.md §5) ──────────────────────────────────────────
+
+    /**
+     * Walk the folder and merge it into the list. A walk that overlapped a move or rename made by
+     * the app is redone. Notes whose file time changed (or that are new) are re-read afterwards.
+     */
     fun refreshTree() {
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _ui.update { it.copy(isRefreshing = true) }
             try {
-                val snap = repo.refreshTree()
-                _ui.update { s ->
-                    val merged = mergeSnapshot(s.tree, snap)
-                    val ordered = orderedVisible(merged.notes, s, merged.folders)
-                    com.marsglorious.hashnote.OrderDebugLogger.snapshotRefresh(ordered, s.sortMode, s.pinned)
-                    s.copy(
-                        tree = merged,
-                        visibleNotes = ordered,
-                        isRefreshing = false,
-                        initialLoadComplete = true,
-                    )
-                }
-                scheduleEnrich()
-            } catch (t: kotlinx.coroutines.CancellationException) {
-                // Refresh was superseded by a newer one — not an error, don't log it.
+                var snap: TreeSnapshot
+                var tries = 0
+                do { val v = pathVersion; snap = repo.refreshTree() } while (v != pathVersion && ++tries < 5)
+                var stale = emptyList<Note>()
+                setTree { old -> merge(old, snap).also { stale = it.second }.first }
+                _ui.update { it.copy(isRefreshing = false, initialLoadComplete = true) }
+                readNotes(stale)
+            } catch (t: CancellationException) {
                 throw t
             } catch (t: Throwable) {
                 CrashReporter.report(app, "refreshTree", t)
@@ -556,67 +321,36 @@ class AppViewModel(
     }
 
     /**
-     * Read note bodies in the background to fill in preview / tags / label that the
-     * fast walk skipped, and to keep the FTS index in sync. Updates the UI in batches
-     * so re-renders don't thrash on a 4000-note tree. Cancellable: any new refreshTree
-     * starts a fresh enrichment pass.
+     * The walk is the truth for which notes and folders exist. A note keeps what the list knew
+     * about it while its file time is unchanged; otherwise it is queued to be re-read.
      */
-    private fun scheduleEnrich() {
-        enrichJob?.cancel()
-        enrichJob = viewModelScope.launch {
-            // Also re-enrich notes whose createdMillis is 0 — this catches notes that have a
-            // cached preview (so were enriched before) but whose FTS entry predates the
-            // creation-date feature and never stored a createdMillis value.
-            val toEnrich = _ui.value.tree.notes.filter { noteNeedsEnrichment(it) }
-            if (toEnrich.isEmpty()) {
-                // Nothing to enrich — snapshot the current order as the final state.
-                val s = _ui.value
-                com.marsglorious.hashnote.OrderDebugLogger.snapshotEnrichDone(
-                    s.visibleNotes, s.sortMode, s.pinned, app)
-                return@launch
-            }
-            val batchSize = 25
-            val enrichedByPath = HashMap<String, Note>(batchSize * 2)
-            for ((i, note) in toEnrich.withIndex()) {
-                val enriched = repo.enrichOne(note) ?: continue
-                enrichedByPath[note.path] = enriched
-                val isBatchEnd = (i + 1) % batchSize == 0 || i == toEnrich.lastIndex
-                if (isBatchEnd) {
-                    val snapshot = enrichedByPath.toMap()
-                    enrichedByPath.clear()
-                    _ui.update { s ->
-                        val newNotes = s.tree.notes.map { n ->
-                            snapshot[n.path] ?: return@map n
-                        }
-                        s.copy(
-                            tree = s.tree.copy(notes = newNotes),
-                            visibleNotes = orderedVisible(newNotes, s, s.tree.folders),
-                        )
-                    }
+    private fun merge(old: TreeSnapshot, walked: TreeSnapshot): Pair<TreeSnapshot, List<Note>> {
+        val known = old.notes.associateBy { it.path }
+        val stale = ArrayList<Note>()
+        val notes = walked.notes.map { w ->
+            val k = known[w.path]
+            if (k == null || k.modifiedMillis != w.modifiedMillis || k.createdMillis == 0L) stale += w
+            // Until re-read, keep showing what was known (with its old time, so it is re-read next time too).
+            k?.copy(title = w.title, parent = w.parent) ?: w
+        }
+        return TreeSnapshot(notes, walked.folders) to stale
+    }
+
+    /** Re-read [notes] from disk (and into the index), updating the list in batches. */
+    private fun readNotes(notes: List<Note>) {
+        readJob?.cancel()
+        if (notes.isEmpty()) return
+        readJob = viewModelScope.launch {
+            for (batch in notes.chunked(25)) {
+                val read = batch.mapNotNull { n ->
+                    val created = _ui.value.tree.notes.firstOrNull { it.path == n.path }?.createdMillis ?: 0L
+                    repo.readNote(n.path, created)
+                }.associateBy { it.path }
+                setTree { t ->
+                    t.copy(notes = t.notes.map { cur -> read[cur.path]?.takeIf { it.modifiedMillis >= cur.modifiedMillis || cur.createdMillis == 0L } ?: cur })
                 }
             }
-            // All enrichment batches done — record final order.
-            val s = _ui.value
-            com.marsglorious.hashnote.OrderDebugLogger.snapshotEnrichDone(
-                s.visibleNotes, s.sortMode, s.pinned, app)
         }
-    }
-
-    /**
-     * Merge the freshly-walked SAF snapshot with the current in-memory tree, preserving
-     * any optimistic entries (just-created notes/folders) that the walk hasn't picked up
-     * yet — the underlying ExternalStorageProvider often serves a stale child listing
-     * for several seconds after createFile/createDirectory. Without this merge, refresh
-     * would wipe the optimistic insert and the user would see their fresh entry vanish.
-     */
-    private fun suppressPath(path: String) {
-        pendingRemovals.add(path)
-        pendingRemovalAt[path] = System.currentTimeMillis()
-    }
-
-    private fun unsuppressPath(path: String) {
-        pendingRemovals.remove(path)
-        pendingRemovalAt.remove(path)
     }
 
     /** Change the notes/folders and recompute what the list shows. */
@@ -626,56 +360,35 @@ class AppViewModel(
 
     /** A note moved or was renamed: its pin goes with it. */
     private fun pathMoved(from: String, to: String) {
-        suppressPath(from)
-        optimisticPaths.add(to)
-        if (from in _ui.value.pinned) {
-            _ui.update { it.copy(pinned = it.pinned - from + to) }
-            val snapshot = _ui.value.pinned.joinToString("\n")
-            viewModelScope.launch { repo.fs.setPref(PREF_PINNED, snapshot) }
-        }
+        pathsChanged()
+        if (from !in _ui.value.pinned) return
+        _ui.update { it.copy(pinned = it.pinned - from + to) }
+        savePref(PREF_PINNED, _ui.value.pinned.joinToString("\n"))
     }
-
-    private fun mergeSnapshot(existing: TreeSnapshot, fresh: TreeSnapshot): TreeSnapshot =
-        reconcileTree(existing, fresh, pendingRemovals, pendingRemovalAt, optimisticPaths)
 
     fun toggleFolder(path: String) {
         _ui.update { s ->
             val next = if (path in s.expandedFolders) s.expandedFolders - path else s.expandedFolders + path
-            s.copy(
-                expandedFolders = next,
-                visibleNotes = orderedVisible(s.tree.notes, s.copy(expandedFolders = next), s.tree.folders),
-            )
+            val n = s.copy(expandedFolders = next)
+            n.copy(visibleNotes = orderedVisible(n.tree.notes, n, n.tree.folders))
         }
-        persistExpanded()
-    }
-
-    private fun persistExpanded() {
-        val snapshot = _ui.value.expandedFolders.joinToString("\n")
-        viewModelScope.launch { repo.fs.setPref(PREF_EXPANDED, snapshot) }
+        savePref(PREF_EXPANDED, _ui.value.expandedFolders.joinToString("\n"))
     }
 
     fun setSortMode(mode: SortMode) {
-        _ui.update { s ->
-            s.copy(
-                sortMode = mode,
-                visibleNotes = orderedVisible(s.tree.notes, s.copy(sortMode = mode), s.tree.folders),
-            )
-        }
-        viewModelScope.launch { repo.fs.setPref(PREF_SORT_MODE, mode.name) }
+        _ui.update { s -> val n = s.copy(sortMode = mode); n.copy(visibleNotes = orderedVisible(n.tree.notes, n, n.tree.folders)) }
+        savePref(PREF_SORT_MODE, mode.name)
     }
 
     fun togglePin(path: String) {
         _ui.update { s ->
-            val next = if (path in s.pinned) s.pinned - path else s.pinned + path
-            s.copy(
-                pinned = next,
-                noteMenuFor = null,
-                visibleNotes = orderedVisible(s.tree.notes, s.copy(pinned = next), s.tree.folders),
-            )
+            val n = s.copy(pinned = if (path in s.pinned) s.pinned - path else s.pinned + path, noteMenuFor = null)
+            n.copy(visibleNotes = orderedVisible(n.tree.notes, n, n.tree.folders))
         }
-        val snapshot = _ui.value.pinned.joinToString("\n")
-        viewModelScope.launch { repo.fs.setPref(PREF_PINNED, snapshot) }
+        savePref(PREF_PINNED, _ui.value.pinned.joinToString("\n"))
     }
+
+    // ── search (docs/PLAN.md §3) ────────────────────────────────────────────
 
     /** Test seam: the last search that finished (results applied), so tests can wait for it. */
     data class SearchDone(val seq: Long, val query: String)
@@ -714,8 +427,7 @@ class AppViewModel(
 
     fun toggleListMode() {
         _ui.update { it.copy(listMode = if (it.listMode == ListViewMode.LIST) ListViewMode.COLLAGE else ListViewMode.LIST) }
-        val snapshot = _ui.value.listMode.name
-        viewModelScope.launch { repo.fs.setPref(PREF_LIST_MODE, snapshot) }
+        savePref(PREF_LIST_MODE, _ui.value.listMode.name)
     }
 
     fun saveListScrollPosition(index: Int, offset: Int) {
@@ -735,27 +447,12 @@ class AppViewModel(
             val byPath = notes.associateBy { it.path }
             return hits.mapNotNull { h -> byPath[h.path]?.copy(preview = h.preview) }
         }
-        return filterVisible(notes, s.expandedFolders, folders).sortedWith(noteComparator(s.sortMode, s.pinned))
-    }
-
-    private fun filterVisible(notes: List<Note>, expanded: Set<String>, folders: List<FolderInfo>): List<Note> {
-        if (folders.isEmpty()) return notes
-        val rootParents = folders.filter { it.depth == 0 }.map { it.parent }.toSet()
-        // Index folders by path once so the parent-chain walk below is O(1) per hop
-        // rather than a linear scan of all folders — this runs on every list update.
-        val foldersByPath = folders.associateBy { it.path }
-        return notes.filter { n ->
-            if (n.parent in rootParents) return@filter true
-            var p = n.parent
-            while (true) {
-                if (p in expanded) {
-                    val f = foldersByPath[p] ?: return@filter true
-                    if (f.depth == 0) return@filter true
-                    p = f.parent
-                } else return@filter false
-            }
-            @Suppress("UNREACHABLE_CODE") true
+        val byPath = folders.associateBy { it.path }
+        fun shown(parent: String): Boolean {
+            val f = byPath[parent] ?: return true          // a top-level note
+            return f.path in s.expandedFolders && shown(f.parent)
         }
+        return notes.filter { shown(it.parent) }.sortedWith(noteComparator(s.sortMode, s.pinned))
     }
 
     // ── the editor session and its one save routine (docs/PLAN.md §2) ────────────
@@ -793,6 +490,7 @@ class AppViewModel(
         if (s.loading) return@withLock true
         val text = if (leaving && body != s.openedBody) autoTags(s, body) else body
         if (leaving && s.isNew && text.isBlank() && title.isBlank()) {
+            pathsChanged()
             repo.deletePermanently(s.path)
             setTree { it.copy(notes = it.notes.filter { n -> n.path != s.path }) }
             return@withLock true
@@ -832,11 +530,8 @@ class AppViewModel(
         val meta = extractMeta(s.path, s.parent, file.name, s.diskBody, file.lastModified())
         setTree { tree ->
             val old = tree.notes.firstOrNull { it.path == oldPath || it.path == s.path }
-            val saved = Note(
-                path = s.path, parent = s.parent, title = titleFromFileName(file.name),
-                preview = meta.preview, modifiedMillis = file.lastModified(),
+            val saved = meta.copy(
                 createdMillis = old?.createdMillis?.takeIf { it > 0 } ?: meta.createdMillis.takeIf { it > 0 } ?: file.lastModified(),
-                tags = meta.tags, label = meta.label,
             )
             tree.copy(notes = tree.notes.filter { it.path != oldPath && it.path != s.path } + saved)
         }
@@ -888,6 +583,7 @@ class AppViewModel(
 
     fun newNote(parentFolder: String? = null) {
         viewModelScope.launch {
+            pathsChanged()
             val (path, parent) = repo.create(parentFolder = parentFolder) ?: run {
                 failed("Couldn't create a note here."); return@launch
             }
@@ -1153,47 +849,24 @@ class AppViewModel(
         if (editable) edit(_ui.value.editingTitle, TextFieldValue(text, TextRange(cursor)))
     }
 
+    // ── list actions ─────────────────────────────────────────────────────────
+
     /** Share a note from the list — reads the body fresh so the share always matches disk. */
     fun shareNote(note: Note) {
         _ui.update { it.copy(noteMenuFor = null) }
-        viewModelScope.launch {
-            val body = repo.read(note.path) ?: note.preview
-            _shareEvents.tryEmit(note.title to body)
-        }
+        viewModelScope.launch { _shareEvents.tryEmit(note.title to (repo.read(note.path) ?: note.preview)) }
     }
 
-    /** Share the note currently open in the editor, straight from the buffer. */
-    fun shareCurrentNote() {
-        val s = _ui.value
-        if (s.editingPath == null) return
-        _shareEvents.tryEmit(s.editingTitle.text to s.editingBody.text)
-    }
-
-    /**
-     * Set rating on a note from the list dropdown. Writes the hashtag to the note body and
-     * updates the in-memory tags optimistically so the chip appears immediately.
-     * Also updates editingBody if this note is currently open in the editor.
-     */
+    /** Set the rating of a note from the list. The open note is rated through the editor instead. */
     fun setRating(path: String, rating: NoteRating?) {
+        _ui.update { it.copy(noteMenuFor = null) }
         if (path == session?.path) { setRatingInEditor(rating); return }
         val note = _ui.value.tree.notes.firstOrNull { it.path == path } ?: return
-        val ratingKeys = NoteRating.entries.map { it.key }.toSet()
-        // Optimistic: update tags so the chip shows immediately
-        val newTags = note.tags.filter { it !in ratingKeys }.let {
-            if (rating != null) it + rating.key else it
-        }
-        _ui.update { state ->
-            val updatedNotes = state.tree.notes.map { n ->
-                if (n.path == path) n.copy(tags = newTags) else n
-            }
-            val updatedTree = state.tree.copy(notes = updatedNotes)
-            state.copy(
-                tree = updatedTree,
-                visibleNotes = orderedVisible(updatedNotes, state, updatedTree.folders),
-            )
-        }
+        val keys = NoteRating.entries.map { it.key }.toSet()
+        setTree { t -> t.copy(notes = t.notes.map { if (it.path == path) it.copy(tags = it.tags.filter { k -> k !in keys } + listOfNotNull(rating?.key)) else it }) }
         viewModelScope.launch {
-            repo.setRating(path, note.parent, rating, note.createdMillis)
+            if (!repo.setRating(path, rating, note.createdMillis)) { failed("Couldn't save the rating."); refreshTree(); return@launch }
+            repo.readNote(path, note.createdMillis)?.let { saved -> setTree { t -> t.copy(notes = t.notes.map { if (it.path == path) saved else it }) } }
         }
     }
 
@@ -1209,105 +882,66 @@ class AppViewModel(
     fun openFolderMenu(path: String) { _ui.update { it.copy(folderMenuFor = path) } }
     fun closeFolderMenu() { _ui.update { it.copy(folderMenuFor = null) } }
 
-    fun startMove(noteUri: String, parent: String) {
-        _ui.update { it.copy(noteMenuFor = null, folderPickerFor = FolderPickerTask.Move(noteUri, parent)) }
-    }
-    fun startCopy(noteUri: String) {
-        _ui.update { it.copy(noteMenuFor = null, folderPickerFor = FolderPickerTask.Copy(noteUri)) }
-    }
+    fun startMove(path: String) { _ui.update { it.copy(noteMenuFor = null, folderPickerFor = FolderPickerTask.Move(listOf(path))) } }
+    fun startCopy(path: String) { _ui.update { it.copy(noteMenuFor = null, folderPickerFor = FolderPickerTask.Copy(path)) } }
     fun startMoveSelection() {
         val paths = _ui.value.selectedPaths.toList()
-        if (paths.isEmpty()) return
-        _ui.update { it.copy(folderPickerFor = FolderPickerTask.MoveMany(paths)) }
+        if (paths.isNotEmpty()) _ui.update { it.copy(folderPickerFor = FolderPickerTask.Move(paths)) }
     }
     fun cancelFolderPicker() { _ui.update { it.copy(folderPickerFor = null) } }
 
-    fun completeFolderPicker(targetFolderUri: String) {
+    /** Move or copy into [targetFolder]. Nothing is overwritten: a taken name becomes "Name (2)". */
+    fun completeFolderPicker(targetFolder: String) {
         val task = _ui.value.folderPickerFor ?: return
-        // Capture parent paths before the optimistic removal erases them from the tree.
-        val manyParents: Map<String, String> = if (task is FolderPickerTask.MoveMany) {
-            _ui.value.tree.notes.filter { it.path in task.paths }.associate { it.path to it.parent }
-        } else emptyMap()
-        // Optimistically drop source notes from the list immediately for Move tasks.
-        when (task) {
-            is FolderPickerTask.Move -> {
-                suppressPath(task.noteUri)
-                _ui.update { s ->
-                    val rest = s.tree.notes.filter { it.path != task.noteUri }
-                    s.copy(tree = s.tree.copy(notes = rest), visibleNotes = orderedVisible(rest, s, s.tree.folders))
-                }
-            }
-            is FolderPickerTask.MoveMany -> {
-                task.paths.forEach { suppressPath(it) }
-                _ui.update { s ->
-                    val rest = s.tree.notes.filter { it.path !in task.paths }
-                    s.copy(
-                        tree = s.tree.copy(notes = rest),
-                        visibleNotes = orderedVisible(rest, s, s.tree.folders),
-                        selectedPaths = emptySet(),
-                    )
-                }
-            }
-            else -> Unit
-        }
+        _ui.update { it.copy(folderPickerFor = null, selectedPaths = emptySet()) }
         viewModelScope.launch {
-            val ok = when (task) {
-                is FolderPickerTask.Move -> repo.moveTo(task.noteUri, targetFolderUri) != null
-                is FolderPickerTask.Copy -> repo.copyTo(task.noteUri, targetFolderUri)
-                is FolderPickerTask.MoveMany -> {
-                    var allOk = true
+            when (task) {
+                is FolderPickerTask.Copy ->
+                    if (!repo.copyTo(task.path, targetFolder)) failed("Couldn't copy the note.")
+                is FolderPickerTask.Move -> {
+                    pathsChanged()
+                    setTree { t -> t.copy(notes = t.notes.filter { it.path !in task.paths }) }
+                    var failures = 0
                     for (path in task.paths) {
-                        val parent = manyParents[path] ?: continue
-                        if (repo.moveTo(path, targetFolderUri) == null) allOk = false
+                        val moved = repo.moveTo(path, targetFolder)
+                        if (moved == null) failures++ else pathMoved(path, moved)
                     }
-                    allOk
+                    if (failures > 0) failed("Couldn't move $failures note(s).")
                 }
             }
-            if (!ok) {
-                if (task is FolderPickerTask.Move) unsuppressPath(task.noteUri)
-                if (task is FolderPickerTask.MoveMany) task.paths.forEach { unsuppressPath(it) }
-                CrashReporter.report(app, "completeFolderPicker",
-                    IllegalStateException("folder move/copy returned false"))
-            }
-            _ui.update { it.copy(folderPickerFor = null) }
             refreshTree()
         }
     }
 
-    fun deleteToTrash(noteUri: String, parent: String) {
-        suppressPath(noteUri)
-        _ui.update { current ->
-            val filteredNotes = current.tree.notes.filter { it.path != noteUri }
-            val filteredVisible = current.visibleNotes.filter { it.path != noteUri }
-            current.copy(
-                noteMenuFor = null,
-                tree = current.tree.copy(notes = filteredNotes),
-                visibleNotes = filteredVisible
-            )
-        }
+    fun deleteToTrash(path: String) = trash(listOf(path))
+
+    fun deleteSelectionToTrash() = trash(_ui.value.selectedPaths.toList())
+
+    private fun trash(paths: List<String>) {
+        if (paths.isEmpty()) return
+        pathsChanged()
+        _ui.update { it.copy(noteMenuFor = null, selectedPaths = emptySet()) }
+        setTree { t -> t.copy(notes = t.notes.filter { it.path !in paths }) }
         viewModelScope.launch {
-            val moved = repo.moveToTrash(noteUri)
-            if (!moved) {
-                // Put the note back in the list and say so.
-                unsuppressPath(noteUri)
-                failed("Couldn't move the note to Trash.")
-                refreshTree()
-                return@launch
-            }
-            // Refresh main tree (off-screen) and trash listing (the one user sees).
+            val failures = paths.count { !repo.moveToTrash(it) }
+            pathsChanged()
+            if (failures > 0) failed("Couldn't move $failures note(s) to Trash.")
             refreshTree()
-            val trashNotes = repo.refreshTrash()
-            _ui.update { it.copy(trashNotes = trashNotes) }
+            _ui.update { it.copy(trashNotes = repo.refreshTrash()) }
         }
     }
+
+    fun toggleNoteSelection(path: String) {
+        _ui.update { s -> s.copy(selectedPaths = if (path in s.selectedPaths) s.selectedPaths - path else s.selectedPaths + path) }
+    }
+
+    fun clearSelection() { _ui.update { it.copy(selectedPaths = emptySet()) } }
+
+    // ── trash screen ─────────────────────────────────────────────────────────
 
     fun openTrash() {
-        // Navigate immediately so the screen opens without waiting for SAF I/O.
         _ui.update { it.copy(screen = Screen.TRASH) }
-        viewModelScope.launch {
-            val notes = repo.refreshTrash()
-            _ui.update { it.copy(trashNotes = notes) }
-        }
+        viewModelScope.launch { _ui.update { it.copy(trashNotes = repo.refreshTrash()) } }
     }
 
     fun openTrashViewer(note: Note) {
@@ -1317,87 +951,27 @@ class AppViewModel(
         }
     }
 
-    fun closeTrashViewer() {
-        _ui.update { it.copy(trashViewerNote = null, trashViewerBody = null) }
-    }
+    fun closeTrashViewer() { _ui.update { it.copy(trashViewerNote = null, trashViewerBody = null) } }
 
-    fun toggleNoteSelection(path: String) {
-        _ui.update { s ->
-            val sel = s.selectedPaths
-            s.copy(selectedPaths = if (path in sel) sel - path else sel + path)
-        }
-    }
-
-    fun clearSelection() {
-        _ui.update { it.copy(selectedPaths = emptySet()) }
-    }
-
-    fun deleteSelectionToTrash() {
-        val selected = _ui.value.selectedPaths.toList()
-        if (selected.isEmpty()) return
-        // Look up each note's parent BEFORE the optimistic tree removal wipes them.
-        val notesByPath: Map<String, Note> = _ui.value.tree.notes
-            .filter { it.path in selected }
-            .associateBy { it.path }
-        selected.forEach { suppressPath(it) }
-        _ui.update { s ->
-            val filteredNotes = s.tree.notes.filter { it.path !in selected }
-            s.copy(
-                selectedPaths = emptySet(),
-                tree = s.tree.copy(notes = filteredNotes),
-                visibleNotes = s.visibleNotes.filter { it.path !in selected },
-            )
-        }
+    /** Back to the notes folder, as "Name (2)" if the name is taken. */
+    fun restoreFromTrash(path: String) {
         viewModelScope.launch {
-            var anyFailed = false
-            for (path in selected) {
-                val note = notesByPath[path]
-                    ?: repo.cachedNotes().firstOrNull { it.path == path }
-                if (note == null) { unsuppressPath(path); continue }
-                val moved = repo.moveToTrash(path)
-                if (!moved) {
-                    unsuppressPath(path)
-                    anyFailed = true
-                }
-            }
-            if (anyFailed) {
-                CrashReporter.report(app, "deleteSelectionToTrash",
-                    IllegalStateException("moveToTrash failed for ${selected.size} notes"))
-            }
-            refreshTree()
+            pathsChanged()
+            if (!repo.restoreFromTrash(path)) failed("Couldn't restore the note.")
             _ui.update { it.copy(trashNotes = repo.refreshTrash()) }
-        }
-    }
-
-    fun restoreFromTrash(noteUri: String) {
-        viewModelScope.launch {
-            val ok = repo.restoreFromTrash(noteUri)
-            if (!ok) {
-                CrashReporter.report(app, "restoreFromTrash",
-                    IllegalStateException("restoreFromTrash returned false"))
-            }
-            val notes = repo.refreshTrash()
-            _ui.update { it.copy(trashNotes = notes) }
             refreshTree()
         }
     }
 
-    /** "Delete forever" now asks first — a one-tap permanent delete was too easy to fat-finger. */
-    fun requestDeletePermanently(noteUri: String) {
-        _ui.update { it.copy(confirmDeleteForever = noteUri) }
-    }
+    /** "Delete forever" asks first — a one-tap permanent delete was too easy to fat-finger. */
+    fun requestDeletePermanently(path: String) { _ui.update { it.copy(confirmDeleteForever = path) } }
     fun cancelDeletePermanently() { _ui.update { it.copy(confirmDeleteForever = null) } }
     fun confirmDeletePermanently() {
-        val uri = _ui.value.confirmDeleteForever ?: return
+        val path = _ui.value.confirmDeleteForever ?: return
         _ui.update { it.copy(confirmDeleteForever = null) }
         viewModelScope.launch {
-            val ok = repo.deletePermanently(uri)
-            if (!ok) {
-                CrashReporter.report(app, "deletePermanently",
-                    IllegalStateException("deletePermanently returned false for $uri"))
-            }
-            val notes = repo.refreshTrash()
-            _ui.update { it.copy(trashNotes = notes) }
+            if (!repo.deletePermanently(path)) failed("Couldn't delete the note.")
+            _ui.update { it.copy(trashNotes = repo.refreshTrash()) }
         }
     }
 
@@ -1406,249 +980,69 @@ class AppViewModel(
     fun confirmEmptyTrash() {
         _ui.update { it.copy(confirmEmptyTrash = false) }
         viewModelScope.launch {
-            runCatching { repo.emptyTrash() }
-                .onFailure { CrashReporter.report(app, "emptyTrash", it) }
-            val notes = repo.refreshTrash()
-            _ui.update { it.copy(trashNotes = notes) }
+            repo.emptyTrash()
+            _ui.update { it.copy(trashNotes = repo.refreshTrash()) }
         }
     }
 
     fun openSettings() { _ui.update { it.copy(screen = Screen.SETTINGS) } }
     fun backToList() { _ui.update { it.copy(screen = Screen.LIST) } }
 
-    /** Open the hashtag picker: rank all known tags by relevance (including those already in the note). */
+    // ── tags in the editor ───────────────────────────────────────────────────
+
+    /** Open the hashtag picker: every known tag ranked for this note, the note's own tags first. */
     fun openHashtagPicker() {
         val s = _ui.value
-        val body = s.editingBody.text
-        val title = s.editingTitle.text
-        val existingLower = HASHTAG_REGEX.findAll("$body $title")
-            .map { it.groupValues[1].lowercase() }
-            .toHashSet()
-        val suggestions = rankHashtagSuggestions(s.tree.notes, body, title, emptySet(), alwaysInclude = existingLower)
+        val own = Hashtags.find(s.editingBody.text + "\n" + s.editingTitle.text).map { it.lowercase() }.toSet()
+        val suggestions = rankHashtagSuggestions(s.tree.notes, s.editingBody.text, s.editingTitle.text, emptySet(), alwaysInclude = own)
         _ui.update { it.copy(hashtagPickerOpen = true, hashtagSuggestions = suggestions) }
     }
 
-    /**
-     * Rank hashtags collected from every note in the tree by relevance to the current note.
-     *
-     * Algorithm (in order of weight):
-     *  1. **Mentions** (×200, cap 1000): stemmed tag words in title (×5 bonus) or body,
-     *     plus synonym matches at 40% credit. Primary signal.
-     *  2. **TF-IDF overlap** (0–350): IDF-weighted sum of current note stems that appear in the
-     *     tag group's combined vocabulary, normalised by note size. Rare shared words score more
-     *     than common ones; popular tags no longer win just from having huge vocabularies.
-     *  3. **Popularity** (log₁₀ scale, cap 60): minor tie-breaker.
-     *  4. **Length similarity** (cap 25) and **recency** (cap 50): weak signals.
-     */
-    private fun rankHashtagSuggestions(
-        notes: List<Note>,
-        body: String,
-        title: String,
-        excludeTags: Set<String>,
-        alwaysInclude: Set<String> = emptySet(),
-        limit: Int = 20,
-    ): List<HashtagSuggestion> {
-        // --- Pass 1: build IDF table over all notes (stemmed) ---
-        val docFreq = HashMap<String, Int>()
-        for (n in notes) {
-            for (w in wordsOf(n.title + " " + n.preview).map { stem(it) }.toHashSet()) {
-                docFreq[w] = (docFreq[w] ?: 0) + 1
-            }
-        }
-        val totalDocs = notes.size.coerceAtLeast(1).toDouble()
-        fun idf(w: String) = kotlin.math.ln((totalDocs + 1.0) / ((docFreq[w] ?: 0).toDouble() + 1.0))
-
-        // --- Pass 2: per-tag aggregation with stemmed vocab ---
-        class TagAgg(var display: String) {
-            var count = 0
-            var lastUsedMillis = 0L
-            val vocab = HashSet<String>()   // stemmed words from notes carrying this tag
-            var totalLen = 0L
-        }
-        val agg = HashMap<String, TagAgg>()
-        for (n in notes) {
-            if (n.tags.isEmpty()) continue
-            val noteStems = wordsOf(n.title + " " + n.preview).map { stem(it) }
-            val noteLen = (n.title.length + n.preview.length).toLong()
-            for (raw in n.tags) {
-                if (raw.isBlank()) continue
-                val a = agg.getOrPut(raw.lowercase()) { TagAgg(raw) }
-                a.count++
-                if (n.modifiedMillis > a.lastUsedMillis) {
-                    a.lastUsedMillis = n.modifiedMillis
-                    a.display = raw
-                }
-                a.vocab.addAll(noteStems)
-                a.totalLen += noteLen
-            }
-        }
-        if (agg.isEmpty()) return emptyList()
-
-        // --- Prepare current-note stems ---
-        val titleStems = wordsOf(title).map { stem(it) }
-        val bodyStems  = wordsOf(body).map  { stem(it) }
-        val currentStemSet = (titleStems + bodyStems).toHashSet()
-        val currentLen = (body.length + title.length).toLong()
-        val now = System.currentTimeMillis()
-
-        return agg.entries
-            .filter { it.key !in excludeTags && it.key !in AutoTags.RESERVED }
-            .map { (key, a) ->
-                val tagWords = key.split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
-                val tagStemSet = (listOf(key) + tagWords).map { stem(it) }.toHashSet()
-                val tagSynStemSet = tagStemSet.flatMap { synonymStemsOf(it) }.toHashSet() - tagStemSet
-
-                // Mentions: title words count 5×; synonym hits count 40%.
-                val titleExact = titleStems.count { it in tagStemSet }
-                val bodyExact  = bodyStems.count  { it in tagStemSet }
-                val titleSyn   = titleStems.count { it in tagSynStemSet }
-                val bodySyn    = bodyStems.count  { it in tagSynStemSet }
-                val rawMentions = titleExact * 5.0 + bodyExact + (titleSyn * 5.0 + bodySyn) * 0.4
-                val mentionScore = (rawMentions * 200).toLong().coerceAtMost(1000)
-
-                // TF-IDF overlap: IDF-weighted shared stems, normalised by current note vocab size.
-                val tfidfSum = currentStemSet.sumOf { sw ->
-                    val hit = sw in a.vocab || synonymStemsOf(sw).any { it in a.vocab }
-                    if (hit) idf(sw) else 0.0
-                }
-                val overlapScore = (tfidfSum / maxOf(currentStemSet.size, 1).toDouble() * 350)
-                    .toLong().coerceAtMost(350)
-
-                // Length similarity to the tag group's average note length.
-                val avgLen = if (a.count > 0) a.totalLen / a.count else 0L
-                val lengthScore = if (avgLen == 0L || currentLen == 0L) 0L else {
-                    val diff = kotlin.math.abs(currentLen - avgLen).toDouble() / maxOf(currentLen, avgLen)
-                    (25 * (1.0 - diff.coerceIn(0.0, 1.0))).toLong()
-                }
-
-                val groupScore = (kotlin.math.log10(a.count.toDouble() + 1) * 20).toLong().coerceAtMost(60)
-                val ageDays = (now - a.lastUsedMillis) / 86_400_000L
-                val recencyScore = (50 * (1.0 - (ageDays / 30.0).coerceIn(0.0, 1.0))).toLong()
-
-                val total = mentionScore + overlapScore + lengthScore + groupScore + recencyScore
-                HashtagSuggestion(
-                    tag = a.display, noteCount = a.count, score = total.toInt(),
-                    scoreMentions = mentionScore.toInt(),
-                    scoreOverlap = overlapScore.toInt(),
-                    scoreLength = lengthScore.toInt(),
-                    scoreGroup = groupScore.toInt(),
-                    scoreRecency = recencyScore.toInt(),
-                )
-            }
-            .sortedByDescending { it.score }
-            .let { sorted ->
-                if (alwaysInclude.isEmpty()) return@let sorted.take(limit)
-                val pinned = sorted.filter { it.tag.lowercase() in alwaysInclude }
-                val pinnedKeys = pinned.map { it.tag.lowercase() }.toHashSet()
-                pinned + sorted.filter { it.tag.lowercase() !in pinnedKeys }.take(limit)
-            }
-    }
-
-    /** Split text into lowercase word tokens (≥3 chars) for similarity/mention analysis. */
-    private fun wordsOf(text: String): List<String> =
-        text.lowercase().split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
-
-    fun closeHashtagPicker() {
-        _ui.update { it.copy(hashtagPickerOpen = false, hashtagSuggestions = emptyList()) }
-    }
+    fun closeHashtagPicker() { _ui.update { it.copy(hashtagPickerOpen = false, hashtagSuggestions = emptyList()) } }
 
     /**
-     * Append [tag] as `#tag ` at the end of the note body. Tags go to the bottom rather than
-     * at the cursor because tapping a picker chip pulls focus off the editor, leaving a stale
-     * (often position-0) caret — inserting there dropped the tag at the top of the note.
-     * Consecutive tags stay grouped on one line; otherwise the tag starts a fresh line.
+     * Add `#tag` to the note's tag line at the bottom (not at the cursor: tapping a chip takes focus
+     * off the editor, leaving a stale caret).
      */
     fun insertHashtag(tag: String) {
-        val cur = _ui.value.editingBody
-        val trimmed = cur.text.trimEnd()
-        val newText = when {
-            trimmed.isEmpty() -> "#$tag "
-            trimmed.substringAfterLast('\n').trimStart().startsWith("#") -> "$trimmed #$tag "
-            else -> "$trimmed\n\n#$tag "
-        }
-        setBodyText(newText)
+        setBodyText(Hashtags.append(_ui.value.editingBody.text, tag) + " ")
         if (_ui.value.hashtagSuggestions.none { it.tag.equals(tag, ignoreCase = true) }) {
             _ui.update { it.copy(hashtagSuggestions = it.hashtagSuggestions + HashtagSuggestion(tag = tag, noteCount = 1, score = 0)) }
         }
     }
 
+    /** Remove the tag when the note has it, else add it (picker stays open). */
+    fun toggleHashtag(tag: String) {
+        val text = _ui.value.editingBody.text
+        val has = Hashtags.find(text).any { it.equals(tag, ignoreCase = true) }
+        setBodyText(if (has) Hashtags.remove(text, listOf(tag)) else Hashtags.append(text, tag) + " ")
+    }
+
     fun insertImage(uri: android.net.Uri) {
         val parent = _ui.value.editingParent.takeIf { it.isNotEmpty() } ?: return
         viewModelScope.launch {
-            val filename = repo.copyImageToAttachments(uri, parent) ?: return@launch
+            val filename = repo.copyImageToAttachments(uri, parent) ?: run { failed("Couldn't add the image."); return@launch }
             val cur = _ui.value.editingBody
             val cursor = cur.selection.start.coerceIn(0, cur.text.length)
             val snippet = "\n![](attachments/$filename)\n"
-            val newText = cur.text.substring(0, cursor) + snippet + cur.text.substring(cursor)
-            setBodyText(newText, cursor + snippet.length)
+            setBodyText(cur.text.substring(0, cursor) + snippet + cur.text.substring(cursor), cursor + snippet.length)
         }
     }
 
-    /**
-     * Toggle a hashtag in the note body without closing the picker.
-     * If the tag is currently in the body it is removed; otherwise it is appended.
-     */
-    fun toggleHashtag(tag: String) {
-        val cur = _ui.value.editingBody
-        val tagLower = tag.lowercase()
-        val inNote = HASHTAG_REGEX.findAll(cur.text)
-            .any { it.groupValues[1].lowercase() == tagLower }
-
-        val newText: String
-        if (inNote) {
-            newText = Regex(""" ?#${Regex.escape(tagLower)}(?![a-zA-Z0-9_\-/])""", RegexOption.IGNORE_CASE)
-                .replace(cur.text, "")
-                .replace(Regex("(?m)^[ \t]+(#[a-zA-Z])"), "$1")
-                .replace(Regex("(?m)^[ \t]+$"), "")
-                .replace(Regex("\n{3,}"), "\n\n")
-                .trimEnd()
-        } else {
-            val trimmed = cur.text.trimEnd()
-            newText = when {
-                trimmed.isEmpty() -> "#$tag "
-                trimmed.substringAfterLast('\n').trimStart().startsWith("#") -> "$trimmed #$tag "
-                else -> "$trimmed\n\n#$tag "
-            }
-        }
-
-        setBodyText(newText)
-    }
+    // ── folders ──────────────────────────────────────────────────────────────
 
     fun openNewFolderDialog() { _ui.update { it.copy(showNewFolderDialog = true) } }
     fun cancelNewFolder() { _ui.update { it.copy(showNewFolderDialog = false) } }
     fun createFolder(name: String) {
+        _ui.update { it.copy(showNewFolderDialog = false) }
         viewModelScope.launch {
-            val createdUri = repo.createFolderReturningUri(name)
-            _ui.update { it.copy(showNewFolderDialog = false) }
-            if (createdUri == null) {
-                CrashReporter.report(app, "createFolder",
-                    IllegalStateException("createFolder('$name') returned null — folder exists or createDirectory failed"))
-            } else {
-                optimisticPaths.add(createdUri)
-                // Same SAF cache problem as new notes: createDirectory often isn't
-                // reflected in the parent's listFiles() until the app restarts.
-                // Splice the folder into the in-memory tree so it shows up now;
-                // refreshTree below reconciles when the cache catches up.
-                val safe = com.marsglorious.hashnote.data.sanitizeFileName(name, fallback = "Folder")
-                val rootPath = runCatching { repo.fs.getFolderPath() }.getOrNull()
-                if (rootPath != null) {
-                    _ui.update { s ->
-                        val newFolder = FolderInfo(
-                            path = createdUri, parent = rootPath, name = safe, depth = 0,
-                        )
-                        val merged = s.tree.folders.filter { it.path != createdUri } + newFolder
-                        s.copy(tree = s.tree.copy(folders = merged))
-                    }
-                }
-            }
+            if (repo.createFolder(name) == null) failed("A folder called “${name.trim()}” already exists or can't be made.")
             refreshTree()
         }
     }
 
     companion object {
-        internal val HASHTAG_REGEX = Regex("""(?<![a-zA-Z0-9_])#([a-zA-Z][a-zA-Z0-9_\-/]*)""")
         private val UNTITLED_REGEX = Regex("""^Untitled( \d+)?$""")
-        private val WORD_SPLIT_REGEX = Regex("[^a-z0-9_/-]+")
 
         const val PREF_SORT_MODE = "ui_sort_mode"
         const val PREF_LIST_MODE = "ui_list_mode"
@@ -1658,167 +1052,9 @@ class AppViewModel(
         const val PREF_HASHTAG_SCORE_DETAILS = "ui_hashtag_score_details"
         const val PREF_RESERVED_TAGS = "ui_reserved_length_tags"
 
-        /**
-         * Lightweight suffix-stripping stemmer. Not a full Porter stemmer — just the most
-         * common English derivational and inflectional suffixes that matter for note topics.
-         * Applied consistently to both note words and the tag vocab so morphological variants
-         * (work / working / worked / workers) all map to the same root for comparison.
-         */
-        internal fun stem(word: String): String {
-            if (word.length < 5) return word
-            return when {
-                word.endsWith("izations") && word.length > 10 -> word.dropLast(8)
-                word.endsWith("isations") && word.length > 10 -> word.dropLast(8)
-                word.endsWith("ization")  && word.length >  9 -> word.dropLast(7)
-                word.endsWith("isation")  && word.length >  9 -> word.dropLast(7)
-                word.endsWith("nesses")   && word.length >  8 -> word.dropLast(6)
-                word.endsWith("ations")   && word.length >  8 -> word.dropLast(6)
-                word.endsWith("ments")    && word.length >  7 -> word.dropLast(5)
-                word.endsWith("ities")    && word.length >  7 -> word.dropLast(5)
-                word.endsWith("tions")    && word.length >  7 -> word.dropLast(5)
-                word.endsWith("ation")    && word.length >  7 -> word.dropLast(5)
-                word.endsWith("ness")     && word.length >  6 -> word.dropLast(4)
-                word.endsWith("ment")     && word.length >  6 -> word.dropLast(4)
-                word.endsWith("ings")     && word.length >  6 -> word.dropLast(4)
-                word.endsWith("ions")     && word.length >  6 -> word.dropLast(4)
-                word.endsWith("ity")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ing")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ion")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ize")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ise")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ful")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("ers")      && word.length >  5 -> word.dropLast(3)
-                word.endsWith("er")       && word.length >  4 -> word.dropLast(2)
-                word.endsWith("ed")       && word.length >  4 -> word.dropLast(2)
-                word.endsWith("es")       && word.length >  4 -> word.dropLast(2)
-                word.endsWith("ly")       && word.length >  5 -> word.dropLast(2)
-                word.endsWith("s")        && word.length >  4 -> word.dropLast(1)
-                else -> word
-            }
-        }
-
-        /**
-         * Curated synonym clusters for common note-taking topics. Entries are unstemmed;
-         * [SYNONYM_INDEX] stems them at build time so lookups work on stemmed words.
-         */
-        private val SYNONYM_GROUPS: List<Set<String>> = listOf(
-            // Communication
-            setOf("email", "mail", "inbox", "message", "correspondence"),
-            setOf("meeting", "call", "sync", "standup", "conference", "discussion", "session", "huddle"),
-            setOf("chat", "message", "conversation", "talk", "discuss"),
-            setOf("present", "presentation", "demo", "talk", "speech", "lecture"),
-            setOf("report", "summary", "update", "status", "progress"),
-            setOf("publish", "share", "post", "distribute", "release", "broadcast"),
-            // Work / career
-            setOf("work", "job", "career", "employment", "profession", "occupation"),
-            setOf("task", "todo", "action", "assignment", "chore", "errand"),
-            setOf("project", "initiative", "program", "effort", "campaign"),
-            setOf("goal", "objective", "target", "aim", "milestone", "outcome", "purpose"),
-            setOf("deadline", "due", "timeline", "schedule"),
-            setOf("plan", "strategy", "roadmap", "outline", "agenda", "blueprint"),
-            setOf("team", "group", "squad", "crew", "colleagues", "staff"),
-            setOf("manager", "boss", "lead", "leadership", "supervisor"),
-            setOf("client", "customer", "stakeholder", "partner", "account"),
-            setOf("feedback", "review", "evaluation", "assessment", "appraisal"),
-            setOf("hire", "recruit", "interview", "candidate", "onboard"),
-            setOf("salary", "compensation", "pay", "wage", "income", "earnings"),
-            setOf("budget", "cost", "expense", "investment", "resource", "funding"),
-            setOf("process", "workflow", "procedure", "method", "approach"),
-            setOf("decision", "choice", "option", "alternative", "consideration"),
-            setOf("problem", "issue", "challenge", "obstacle", "difficulty", "blocker"),
-            setOf("solution", "fix", "resolve", "answer", "workaround", "remedy"),
-            setOf("idea", "thought", "concept", "notion", "insight", "inspiration", "brainstorm"),
-            setOf("note", "memo", "reminder", "annotation", "remark", "observation"),
-            setOf("document", "file", "record", "archive", "artifact"),
-            setOf("research", "study", "investigate", "explore", "analyze", "examine"),
-            setOf("learn", "understand", "master", "acquire", "grasp"),
-            setOf("change", "update", "modify", "revise", "improve", "enhance", "refine"),
-            // Technology / software
-            setOf("code", "coding", "programming", "develop", "software", "implementation"),
-            setOf("bug", "defect", "error", "issue", "glitch", "crash", "fault"),
-            setOf("feature", "functionality", "capability", "requirement"),
-            setOf("test", "testing", "verify", "validate", "check", "spec"),
-            setOf("deploy", "deployment", "release", "launch", "publish", "ship"),
-            setOf("refactor", "cleanup", "restructure", "improve", "optimize"),
-            setOf("design", "architecture", "structure", "pattern", "system"),
-            setOf("performance", "speed", "latency", "efficiency", "optimize"),
-            setOf("security", "authentication", "authorization", "permission", "access"),
-            setOf("data", "database", "storage", "persist", "record"),
-            setOf("api", "endpoint", "interface", "service", "integration"),
-            setOf("sprint", "iteration", "agile", "scrum", "cycle"),
-            setOf("ticket", "task", "card", "story"),
-            setOf("monitor", "log", "trace", "observe", "track", "metric"),
-            setOf("config", "configuration", "setup", "settings", "preference"),
-            setOf("documentation", "docs", "readme", "guide", "manual", "wiki"),
-            setOf("library", "dependency", "package", "module", "framework"),
-            setOf("mobile", "android", "ios", "phone"),
-            setOf("web", "website", "frontend", "browser", "page"),
-            setOf("server", "backend", "cloud", "infrastructure", "host"),
-            setOf("notification", "alert", "reminder", "event", "trigger"),
-            setOf("container", "docker", "kubernetes", "image"),
-            setOf("pipeline", "workflow", "automation", "process", "job"),
-            // Health / fitness
-            setOf("health", "wellness", "wellbeing", "medical", "fitness"),
-            setOf("exercise", "workout", "training", "sport", "activity", "gym"),
-            setOf("food", "meal", "eat", "diet", "nutrition", "cooking", "recipe"),
-            setOf("sleep", "rest", "recovery", "relax", "recharge", "nap"),
-            setOf("mental", "mind", "emotion", "feeling", "mood"),
-            setOf("stress", "anxiety", "worry", "overwhelm", "burnout"),
-            setOf("meditation", "mindfulness", "focus", "calm", "breathe"),
-            // Personal / life
-            setOf("family", "parent", "child", "home", "household"),
-            setOf("friend", "social", "relationship", "connection", "community"),
-            setOf("travel", "trip", "vacation", "holiday", "journey", "adventure"),
-            setOf("money", "finance", "financial", "budget", "saving", "investment"),
-            setOf("shopping", "buy", "purchase", "order", "acquire"),
-            setOf("home", "house", "apartment", "room", "space"),
-            setOf("hobby", "interest", "passion", "activity", "leisure"),
-            setOf("habit", "routine", "practice", "ritual", "discipline"),
-            setOf("journal", "diary", "reflection", "personal"),
-            setOf("gratitude", "appreciate", "thankful", "positive"),
-            setOf("motivation", "inspiration", "energy", "drive", "enthusiasm"),
-            setOf("event", "occasion", "celebration", "gathering"),
-            // Learning / education
-            setOf("study", "learn", "research", "explore", "investigate"),
-            setOf("read", "reading", "book", "article", "paper", "publication"),
-            setOf("course", "class", "lesson", "tutorial", "training", "workshop"),
-            setOf("skill", "ability", "competency", "expertise", "knowledge"),
-            setOf("summary", "review", "highlight", "takeaway"),
-            // Creative
-            setOf("write", "writing", "draft", "compose", "author", "create"),
-            setOf("design", "create", "build", "craft", "make"),
-            setOf("music", "song", "melody", "sound", "audio", "listen"),
-            setOf("art", "visual", "image", "graphic", "illustration"),
-            setOf("story", "narrative", "content", "creative"),
-            setOf("video", "film", "movie", "clip", "watch"),
-            setOf("photo", "image", "picture", "photograph", "shot"),
-            // Admin / misc
-            setOf("organize", "sort", "categorize", "structure", "arrange", "manage"),
-            setOf("search", "find", "look", "discover", "locate"),
-            setOf("link", "reference", "resource", "connection"),
-            setOf("delete", "remove", "clear", "clean", "archive"),
-            setOf("backup", "save", "preserve", "protect", "store"),
-        )
-
-        // Reverse index: stemmedWord → set of stemmed synonyms. Built once on first use.
-        private val SYNONYM_INDEX: Map<String, Set<String>> by lazy {
-            val stemmedGroups = SYNONYM_GROUPS.map { g -> g.map { stem(it) }.toSet() }
-            val map = HashMap<String, HashSet<String>>()
-            for (group in stemmedGroups) {
-                for (word in group) {
-                    map.getOrPut(word) { HashSet() }.addAll(group - word)
-                }
-            }
-            map
-        }
-
-        internal fun synonymStemsOf(stemmedWord: String): Set<String> =
-            SYNONYM_INDEX[stemmedWord] ?: emptySet()
-
         fun factory(app: App) = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                AppViewModel(app, app.repository) as T
+            override fun <T : ViewModel> create(modelClass: Class<T>): T = AppViewModel(app, app.repository) as T
         }
     }
 }

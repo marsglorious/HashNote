@@ -7,7 +7,6 @@ import androidx.test.core.app.ApplicationProvider
 import com.marsglorious.hashnote.data.FileStore
 import com.marsglorious.hashnote.data.FolderInfo
 import com.marsglorious.hashnote.data.Note
-import com.marsglorious.hashnote.data.NoteMeta
 import com.marsglorious.hashnote.data.NoteRating
 import com.marsglorious.hashnote.data.applyRatingToBody
 import com.marsglorious.hashnote.data.extractMeta
@@ -23,9 +22,7 @@ import com.marsglorious.hashnote.ui.editor.splitIntoBlocks
 import com.marsglorious.hashnote.ui.editor.swipeCommitDelta
 import com.marsglorious.hashnote.viewmodel.AppViewModel
 import com.marsglorious.hashnote.viewmodel.SortMode
-import com.marsglorious.hashnote.viewmodel.mergeWalkNote
 import com.marsglorious.hashnote.viewmodel.noteComparator
-import com.marsglorious.hashnote.viewmodel.noteNeedsEnrichment
 import java.io.File
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -41,12 +38,6 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class LogicChecksTest {
     private val ctx: Context get() = ApplicationProvider.getApplicationContext()
-
-    /** Meta: title from YAML frontmatter */
-    @Test fun metaTitleFromYAMLFrontmatter() {
-        val m = meta("---\ntitle: My Note\n---\nBody.")
-        expect("My Note", m.title)
-    }
 
     /** Meta: tags array from frontmatter (sorted) */
     @Test fun metaTagsArrayFromFrontmatterSorted() {
@@ -90,60 +81,6 @@ class LogicChecksTest {
     @Test fun metaInvalidDateIgnoredCreatedMillisStays0() {
         val m = meta("---\ncreated: not-a-date\n---\nBody.")
         expect(0L, m.createdMillis)
-    }
-
-    /** mergeWalkNote: restores createdMillis from cache (the bug that kept shipping) */
-    @Test fun mergeWalkNoteRestoresCreatedMillisFromCacheTheBugThatKeptShipping() {
-        // Exact scenario that broke: walk produces 0, cache has frontmatter value.
-        val mtime = 9_000_000L
-        val fresh  = Note("/a.md", "/", "T", "",        mtime, 0L,            emptyList(), null)
-        val cached = Note("/a.md", "/", "T", "preview", mtime, 1406764800000L, emptyList(), null)
-        val merged = mergeWalkNote(fresh, cached)
-        expect(1406764800000L, merged.createdMillis) // was 0L before the fix
-    }
-
-    /** mergeWalkNote: restores preview, tags, label from cache */
-    @Test fun mergeWalkNoteRestoresPreviewTagsLabelFromCache() {
-        val mtime = 9_000_000L
-        val fresh  = Note("/a.md", "/", "T", "",        mtime, 0L, emptyList(),        null)
-        val cached = Note("/a.md", "/", "T", "preview", mtime, 0L, listOf("kotlin"), "Work")
-        val merged = mergeWalkNote(fresh, cached)
-        expect("preview",       merged.preview)
-        expect(listOf("kotlin"), merged.tags)
-        expect("Work",          merged.label)
-    }
-
-    /** mergeWalkNote: null cache returns fresh note unchanged */
-    @Test fun mergeWalkNoteNullCacheReturnsFreshNoteUnchanged() {
-        val fresh = Note("/new.md", "/", "T", "", 5000L, 0L, emptyList(), null)
-        expect(fresh, mergeWalkNote(fresh, null))
-    }
-
-    /** mergeWalkNote: fresh createdMillis kept when cached has 0 */
-    @Test fun mergeWalkNoteFreshCreatedMillisKeptWhenCachedHas0() {
-        val fresh  = Note("/a.md", "/", "T", "",        5000L, 3000L, emptyList(), null)
-        val cached = Note("/a.md", "/", "T", "preview", 5000L, 0L,    emptyList(), null)
-        expect(3000L, mergeWalkNote(fresh, cached).createdMillis)
-    }
-
-    /** noteNeedsEnrichment: empty preview → needs enrichment */
-    @Test fun noteNeedsEnrichmentEmptyPreviewNeedsEnrichment() {
-        val note = Note("/a.md", "/", "T", "", 5000L, 1406764800000L, emptyList(), null)
-        require(noteNeedsEnrichment(note)) { "empty preview must trigger enrichment" }
-    }
-
-    /** noteNeedsEnrichment: preview present + createdMillis=0 → needs enrichment (the bug) */
-    @Test fun noteNeedsEnrichmentPreviewPresentCreatedMillis0NeedsEnrichmentTheBug() {
-        // Old filter was `preview.isEmpty()` only — this note would have been SKIPPED,
-        // permanently showing the wrong date. The fixed filter catches it.
-        val staleNote = Note("/a.md", "/", "T", "some preview", 5000L, 0L, emptyList(), null)
-        require(noteNeedsEnrichment(staleNote)) { "createdMillis=0 must trigger enrichment even with preview" }
-    }
-
-    /** noteNeedsEnrichment: preview present + createdMillis>0 → skip enrichment */
-    @Test fun noteNeedsEnrichmentPreviewPresentCreatedMillis0SkipEnrichment() {
-        val goodNote = Note("/a.md", "/", "T", "preview", 5000L, 1406764800000L, emptyList(), null)
-        require(!noteNeedsEnrichment(goodNote)) { "fully populated note must not be re-enriched" }
     }
 
     /** resolveCreatedMillis: frontmatter wins over everything */
@@ -234,59 +171,6 @@ class LogicChecksTest {
             val mtime = f.lastModified()
             require(btime <= mtime) { "birth time $btime > mtime $mtime after write" }
         } finally { f.delete() }
-    }
-
-    /** Enrich pipeline: frontmatter created date survives full walk→enrich cycle */
-    @Test fun enrichPipelineFrontmatterCreatedDateSurvivesFullWalkEnrichCycle() {
-        // Simulate the full pipeline for a Google Keep import note.
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val content = "---\ncreated: 2014-07-31\nmodified: 2014-07-31\nsource: google-keep\n---\nBody text."
-        val f = File(dir, "keep-${System.nanoTime()}.md").also { it.writeText(content) }
-        try {
-            val mtime = f.lastModified()
-            // Step 1: walk produces createdMillis=0
-            val walkNote = Note(f.absolutePath, dir.absolutePath, "keep", "", mtime, 0L, emptyList(), null)
-            expect(0L, walkNote.createdMillis)
-            // Step 2: extractMeta finds the frontmatter date
-            val m = extractMeta(f.absolutePath, dir.absolutePath, f.name, content, mtime)
-            expect(1406764800000L, m.createdMillis)
-            // Step 3: effectiveCreated = frontmatter value (not birth time fallback)
-            val effectiveCreated = if (m.createdMillis > 0L) m.createdMillis else fileCreationMillis(f)
-            expect(1406764800000L, effectiveCreated)
-            // Step 4: enriched note has correct createdMillis
-            val enrichedNote = Note.fromMeta(m).copy(createdMillis = effectiveCreated)
-            expect(1406764800000L, enrichedNote.createdMillis)
-            expect(1406764800000L, enrichedNote.displayMillis)
-            // Step 5: it's a midnight-UTC value → date-only display format
-            require(effectiveCreated % 86_400_000L == 0L) { "expected midnight-UTC value for date-only format" }
-        } finally { f.delete() }
-    }
-
-    /** Enrich pipeline: no-frontmatter note uses file birth time */
-    @Test fun enrichPipelineNoFrontmatterNoteUsesFileBirthTime() {
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val f = File(dir, "plain-${System.nanoTime()}.md").also { it.writeText("Just a plain note.") }
-        try {
-            val mtime = f.lastModified()
-            val walkNote = Note(f.absolutePath, dir.absolutePath, "plain", "", mtime, 0L, emptyList(), null)
-            val m = extractMeta(f.absolutePath, dir.absolutePath, f.name, f.readText(), mtime)
-            expect(0L, m.createdMillis)
-            val effectiveCreated = if (m.createdMillis > 0L) m.createdMillis else fileCreationMillis(f)
-            require(effectiveCreated > 0L) { "expected birth time > 0, got $effectiveCreated" }
-            require(effectiveCreated <= mtime) { "birth time $effectiveCreated > mtime $mtime" }
-        } finally { f.delete() }
-    }
-
-    /** Meta: heading used as title when no frontmatter */
-    @Test fun metaHeadingUsedAsTitleWhenNoFrontmatter() {
-        val m = meta("# My Heading\n\nBody text.")
-        expect("My Heading", m.title)
-    }
-
-    /** Meta: first non-empty line used as title fallback */
-    @Test fun metaFirstNonEmptyLineUsedAsTitleFallback() {
-        val m = meta("\nJust a plain line\nMore text.")
-        expect("Just a plain line", m.title)
     }
 
     /** Meta: filename used when body is blank */
@@ -532,22 +416,8 @@ class LogicChecksTest {
 
     // ── helpers ────────────────────────────────────────────────────────────────
 
-    private fun n(path: String, mtime: Long) =
-        Note(path, "/root", "T", "", mtime, mtime, emptyList(), null)
-
-    private fun note(path: String, parent: String) =
-        Note(path, parent, "T", "", 1000L, 1000L, emptyList(), null)
-
     private fun meta(text: String) =
         extractMeta("/f.md", "/", "f.md", text, 0L)
-
-    private fun nm(
-        path: String,
-        title: String = "t",
-        preview: String = "",
-        label: String? = null,
-        mtime: Long = 1000L,
-    ) = NoteMeta(path, "/", title, preview, mtime, 0L, emptyList(), label)
 
     private fun <T> expect(expected: T, actual: T) {
         if (expected != actual) throw AssertionError("expected <$expected> but was <$actual>")

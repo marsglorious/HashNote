@@ -135,9 +135,8 @@ class MainActivity : ComponentActivity() {
                         ?: ""
                     FolderPickerDialog(
                         title = when (task) {
-                            is FolderPickerTask.Move -> "Move to…"
+                            is FolderPickerTask.Move -> if (task.paths.size == 1) "Move to…" else "Move ${task.paths.size} notes to…"
                             is FolderPickerTask.Copy -> "Copy to…"
-                            is FolderPickerTask.MoveMany -> "Move ${task.paths.size} notes to…"
                         },
                         folders = ui.tree.folders,
                         rootUri = rootUri,

@@ -1,6 +1,9 @@
 package com.marsglorious.hashnote.real
 
 import com.marsglorious.hashnote.data.NoteRating
+import com.marsglorious.hashnote.data.NoteRepository
+import com.marsglorious.hashnote.data.TreeSnapshot
+import kotlinx.coroutines.CompletableDeferred
 import com.marsglorious.hashnote.viewmodel.EditorMode
 import com.marsglorious.hashnote.viewmodel.Screen
 import com.marsglorious.hashnote.viewmodel.SortMode
@@ -221,7 +224,7 @@ class SavingTest : RealStackTest() {
         assertFalse(file("Old name.md").exists())
         assertEquals("zanzibar trip", file("New name.md").readText())
         assertEquals("rename alone must not rewrite the body", OLD, file("New name.md").lastModified())
-        val idx = index.allSorted(100u).map { it.path }
+        val idx = index.all().map { it.path }
         assertEquals(listOf(file("New name.md").absolutePath), idx)
         assertEquals(listOf("New name"), vm.uiState.value.tree.notes.map { it.title })
     }
@@ -288,7 +291,7 @@ class SavingTest : RealStackTest() {
         put("Keep.md", "keep me", OLD)
         val vm = newVm(); load(vm)
         val n = vm.note("Keep.md")
-        vm.deleteToTrash(n.path, n.parent); advanceUntilIdle()
+        vm.deleteToTrash(n.path); advanceUntilIdle()
         assertFalse(file("Keep.md").exists())
         assertEquals("keep me", file("Trash/Keep.md").readText())
         assertTrue(vm.uiState.value.visibleNotes.isEmpty())
@@ -303,7 +306,7 @@ class SavingTest : RealStackTest() {
         put("Plan.md", "old plan", OLD)
         val vm = newVm(); load(vm)
         val n = vm.note("Plan.md")
-        vm.deleteToTrash(n.path, n.parent); advanceUntilIdle()
+        vm.deleteToTrash(n.path); advanceUntilIdle()
         put("Plan.md", "new plan", OLD + 1000)
         vm.refreshTree(); advanceUntilIdle()
         vm.restoreFromTrash(file("Trash/Plan.md").absolutePath); advanceUntilIdle()
@@ -316,7 +319,7 @@ class SavingTest : RealStackTest() {
         put("Work/Todo.md", "work todo", OLDER)
         val vm = newVm(); load(vm)
         for (rel in listOf("Todo.md", "Work/Todo.md")) {
-            val n = vm.note(rel); vm.deleteToTrash(n.path, n.parent); advanceUntilIdle()
+            val n = vm.note(rel); vm.deleteToTrash(n.path); advanceUntilIdle()
         }
         val trashed = file("Trash").listFiles()!!.map { it.readText() }.sorted()
         assertEquals(listOf("first todo", "work todo"), trashed)
@@ -327,7 +330,7 @@ class SavingTest : RealStackTest() {
         file("Kitchen").mkdirs()
         val vm = newVm(); load(vm)
         val n = vm.note("Recipe.md")
-        vm.startMove(n.path, n.parent)
+        vm.startMove(n.path)
         vm.completeFolderPicker(file("Kitchen").absolutePath); advanceUntilIdle()
         assertFalse(file("Recipe.md").exists())
         assertEquals("sourdough starter", file("Kitchen/Recipe.md").readText())
@@ -342,7 +345,7 @@ class SavingTest : RealStackTest() {
         put("Work/Ideas.md", "work ideas", OLDER)
         val vm = newVm(); load(vm)
         val n = vm.note("Ideas.md")
-        vm.startMove(n.path, n.parent)
+        vm.startMove(n.path)
         vm.completeFolderPicker(file("Work").absolutePath); advanceUntilIdle()
         val bodies = (file("Work").listFiles()!! + root.listFiles()!!).filter { it.isFile }.map { it.readText() }.sorted()
         assertEquals(listOf("root ideas", "work ideas"), bodies)
@@ -361,18 +364,17 @@ class SavingTest : RealStackTest() {
     @Test fun deletePermanently_andEmptyTrash_removeFilesAndIndex() = test {
         put("A.md", "a", OLD); put("B.md", "b", OLD)
         val vm = newVm(); load(vm)
-        for (rel in listOf("A.md", "B.md")) { val n = vm.note(rel); vm.deleteToTrash(n.path, n.parent); advanceUntilIdle() }
+        for (rel in listOf("A.md", "B.md")) { val n = vm.note(rel); vm.deleteToTrash(n.path); advanceUntilIdle() }
         vm.requestDeletePermanently(file("Trash/A.md").absolutePath)
         vm.confirmDeletePermanently(); advanceUntilIdle()
         assertFalse(file("Trash/A.md").exists())
         vm.requestEmptyTrash(); vm.confirmEmptyTrash(); advanceUntilIdle()
         assertTrue(file("Trash").listFiles()!!.isEmpty())
-        assertTrue(index.allSorted(10u).isEmpty())
+        assertTrue(index.all().isEmpty())
     }
 
     // ── files changed outside the app ────────────────────────────────────────
 
-    @KnownBug("A note edited outside the app (sync, other editor) keeps its old preview and tags in the list after refresh")
     @Test fun externalEdit_listShowsNewContentAfterRefresh() = test {
         put("Sync.md", "old words #oldtag", OLD)
         val vm = newVm(); load(vm)
@@ -381,6 +383,24 @@ class SavingTest : RealStackTest() {
         val n = vm.note("Sync.md")
         assertTrue("preview: ${n.preview}", n.preview.contains("fresh words"))
         assertEquals(listOf("newtag"), n.tags)
+    }
+
+    @Test fun renameDuringAFolderWalk_doesNotLoseTheNote() = test {
+        put("Old.md", "body", OLD)
+        val slow = object : NoteRepository(app, index, fs, dispatcher, dispatcher) {
+            var gate: CompletableDeferred<Unit>? = null
+            override suspend fun refreshTree(): TreeSnapshot = super.refreshTree().also { gate?.await() }
+        }
+        val vm = newVm(slow); load(vm)
+        open(vm, "Old.md")
+        slow.gate = CompletableDeferred()
+        vm.refreshTree(); runCurrent()              // the walk has listed Old.md and is still running
+        setTitle(vm, "New"); advanceTimeBy(600); runCurrent()   // autosave renames the file
+        slow.gate!!.complete(Unit); slow.gate = null
+        advanceUntilIdle()
+        assertEquals(listOf("New"), vm.uiState.value.tree.notes.map { it.title })
+        assertEquals(listOf(file("New.md").absolutePath), index.all().map { it.path })
+        assertEquals(listOf("New"), search(vm, "body"))
     }
 
     @Test fun externalNewFile_appearsAfterRefresh() = test {
@@ -397,7 +417,7 @@ class SavingTest : RealStackTest() {
         file("Gone.md").delete()
         vm.refreshTree(); advanceUntilIdle()
         assertTrue(vm.uiState.value.visibleNotes.isEmpty())
-        assertTrue(index.allSorted(10u).isEmpty())
+        assertTrue(index.all().isEmpty())
     }
 
     @Test fun noteDeletedOutsideWhileOpen_closingWithoutEdits_doesNotRecreateIt() = test {

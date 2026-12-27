@@ -318,10 +318,7 @@ fun EditorScreen(state: UiState, viewModel: AppViewModel, onBack: () -> Unit) {
                 modifier = Modifier.weight(1f),
             )
             val currentInNote = remember(state.editingBody.text) {
-                AppViewModel.HASHTAG_REGEX
-                    .findAll(state.editingBody.text)
-                    .map { it.groupValues[1].lowercase() }
-                    .toSet()
+                com.marsglorious.hashnote.data.Hashtags.find(state.editingBody.text).map { it.lowercase() }.toSet()
             }
             if (state.hashtagPickerOpen) {
                 HashtagPickerPanel(

@@ -65,7 +65,7 @@ class ScalingTest : RealStackTest() {
         assertEquals(n, vmCold.uiState.value.tree.notes.size)
         // Index build alone (enrich every note again), as a separate number.
         val notes = vmCold.uiState.value.tree.notes
-        val indexMs = ms { for (note in notes) repo.enrichOne(note) }
+        val indexMs = ms { for (note in notes) repo.readNote(note.path) }
         val cacheMs = median((1..3).map { ms { repo.cachedNotes() } })
         kill(vmCold)
 
