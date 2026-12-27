@@ -570,6 +570,19 @@ class SavingTest : RealStackTest() {
         assertEquals(OLD, file("Untitled 3.md").lastModified())
     }
 
+    @Test fun pinFollowsMove() = test {
+        put("Recipe.md", "bread", OLD)
+        file("Kitchen").mkdirs()
+        val vm = newVm(); load(vm)
+        vm.togglePin(file("Recipe.md").absolutePath); runCurrent()
+        vm.startMove(file("Recipe.md").absolutePath)
+        vm.completeFolderPicker(file("Kitchen").absolutePath); advanceUntilIdle()
+        assertEquals(setOf(file("Kitchen/Recipe.md").absolutePath), vm.uiState.value.pinned)
+        kill(vm); restartStack()
+        val vm2 = newVm(); startApp(vm2)
+        assertEquals("the moved pin is saved", setOf(file("Kitchen/Recipe.md").absolutePath), vm2.uiState.value.pinned)
+    }
+
     @Test fun pinFollowsRename() = test {
         put("Old.md", "x", OLD)
         val vm = newVm(); load(vm)

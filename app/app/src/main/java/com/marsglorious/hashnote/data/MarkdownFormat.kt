@@ -1,14 +1,8 @@
 package com.marsglorious.hashnote.data
 
 /**
- * Kotlin-native markdown format toggling, replacing the Rust `apply_format` FFI call.
- *
- * Two reasons this lives here instead of the Rust core:
- *  1. Offsets. Compose selections are UTF-16 code-unit offsets; the Rust side indexed
- *     bytes. Any note containing a non-ASCII character (emoji, accents, CJK) had its
- *     formatting applied at the wrong position.
- *  2. Toggling. The old path always wrapped, so tapping Bold twice produced
- *     `****text****`. This implementation detects existing markers and removes them.
+ * Toolbar formatting (bold, italic, lists…). Offsets are Compose's UTF-16 offsets, and applying
+ * a format that is already there removes it, so Bold twice gives back the plain text.
  */
 object MarkdownFormat {
 

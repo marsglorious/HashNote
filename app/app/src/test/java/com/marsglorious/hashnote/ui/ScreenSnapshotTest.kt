@@ -116,7 +116,7 @@ class ScreenSnapshotTest {
         val vis = visible ?: notes.filter { it.parent == root || it.parent in expanded }
         return UiState(
             screen = Screen.LIST, listMode = mode, hasFolder = true, folderKnown = true,
-            initialLoadComplete = true, query = query,
+            initialLoadComplete = true, query = query, searchedQuery = query,
             tree = TreeSnapshot(notes, folders), expandedFolders = expanded,
             visibleNotes = vis, searchHighlights = highlights,
         )

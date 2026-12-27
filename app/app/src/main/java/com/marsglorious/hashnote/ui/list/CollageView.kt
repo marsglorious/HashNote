@@ -9,11 +9,7 @@ import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.MoveToInbox
 import androidx.compose.material.icons.outlined.PushPin
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,9 +26,6 @@ import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.ui.theme.MdColors
 import com.marsglorious.hashnote.viewmodel.AppViewModel
 import com.marsglorious.hashnote.viewmodel.UiState
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -86,13 +79,7 @@ fun CollageGrid(state: UiState, viewModel: AppViewModel) {
                     previewHighlights = hl?.second.orEmpty(),
                     onClick = { viewModel.openNote(note) },
                     onLongClick = { viewModel.openNoteMenu(note.path) },
-                    showMenu = state.noteMenuFor == note.path,
-                    onDismissMenu = { viewModel.closeNoteMenu() },
-                    onMove = { viewModel.startMove(note.path) },
-                    onCopy = { viewModel.startCopy(note.path) },
-                    onDelete = { viewModel.deleteToTrash(note.path) },
-                    onPin = { viewModel.togglePin(note.path) },
-                    onShare = { viewModel.shareNote(note) },
+                    menu = { NoteMenu(note, note.path in state.pinned, state.noteMenuFor == note.path, viewModel) },
                     onTagClick = { tag -> viewModel.setQuery("#$tag") },
                 )
             }
@@ -114,13 +101,7 @@ internal fun CollageTile(
     previewHighlights: List<Int> = emptyList(),
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    showMenu: Boolean,
-    onDismissMenu: () -> Unit,
-    onMove: () -> Unit,
-    onCopy: () -> Unit,
-    onDelete: () -> Unit,
-    onPin: () -> Unit = {},
-    onShare: () -> Unit = {},
+    menu: @Composable () -> Unit = {},
     onTagClick: (String) -> Unit = {},
 ) {
     val titleText = note.title.ifBlank { "Untitled" }
@@ -173,7 +154,7 @@ internal fun CollageTile(
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(formatDate(note.modifiedMillis), fontSize = 11.sp, color = MdColors.OnSurfaceFaint)
+                Text(noteDate(note, short = true), fontSize = 11.sp, color = MdColors.OnSurfaceFaint)
                 note.label?.let { lbl ->
                     Spacer(Modifier.weight(1f))
                     Box(
@@ -187,29 +168,7 @@ internal fun CollageTile(
             }
         }
         }
-        DropdownMenu(
-            expanded = showMenu,
-            onDismissRequest = onDismissMenu,
-            modifier = Modifier.background(MdColors.SurfaceHi),
-        ) {
-            DropdownMenuItem(text = { Text(if (pinned) "Unpin" else "Pin", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onPin)
-            DropdownMenuItem(text = { Text("Share", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.Share, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onShare)
-            DropdownMenuItem(text = { Text("Move to…", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.MoveToInbox, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onMove)
-            DropdownMenuItem(text = { Text("Copy to…", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onCopy)
-            DropdownMenuItem(text = { Text("Delete", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onDelete)
-        }
+        menu()
     }
 }
 
-private val dateFmt = SimpleDateFormat("d/M/yy", Locale.getDefault())
-private fun formatDate(ms: Long): String = dateFmt.format(Date(ms))

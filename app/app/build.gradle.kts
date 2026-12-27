@@ -18,17 +18,15 @@ android {
         applicationId = "com.marsglorious.hashnote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 103
-        versionName = "1.16.0"
+        versionCode = 104
+        versionName = "1.17.0"
         vectorDrawables { useSupportLibrary = true }
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     testOptions {
         unitTests {
             isIncludeAndroidResources = true
         }
-        animationsDisabled = true
     }
 
     // The release key is only on the build server. Without keystore.properties, debug builds and
@@ -92,12 +90,7 @@ android {
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     }
-    installation {
-        timeOutInMs = 120000
-    }
 }
-
-tasks.register("prepareKotlinBuildScriptModel") {}
 
 // Unit tests and Paparazzi screenshots always run in UTC, so note dates render the same on
 // every machine (the server, a laptop, GitHub Actions) and the saved images stay valid.
@@ -145,27 +138,17 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.datastore:datastore-preferences:1.0.0")
-    debugImplementation("androidx.compose.ui:ui-tooling")
 
-    // Unit tests (plain JUnit + Robolectric for the SQLite test only)
+    // Unit tests: JUnit, Robolectric (real SQLite, real files, real view model), Compose UI tests
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.12.2")
     testImplementation("androidx.test:core:1.5.0")
-    testImplementation("androidx.test.ext:junit:1.1.5")
     testImplementation(composeBom)
     testImplementation("androidx.compose.ui:ui-test-junit4")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.8.1")
 
-    // Instrumented (emulator / device)
-    androidTestImplementation("androidx.test.ext:junit:1.1.5")
-    androidTestImplementation("androidx.test:rules:1.5.0")
-    androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")
-    androidTestImplementation(composeBom)
-    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
-    androidTestImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

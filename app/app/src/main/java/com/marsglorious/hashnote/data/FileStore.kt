@@ -113,7 +113,7 @@ open class FileStore(private val ctx: Context) {
 }
 
 /**
- * Convert a SAF tree URI to an absolute file path on internal storage.
+ * Convert the folder picker's tree URI to an absolute file path on internal storage.
  * Returns null for SD card and cloud storage URIs — those can't be accessed
  * via java.io.File regardless of permissions.
  */

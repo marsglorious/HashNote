@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.NoteAdd
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Refresh
@@ -167,7 +168,7 @@ fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: (
                     .size(24.dp),
             )
         }
-        FloatingActionButton(
+        if (state.folderKnown && state.hasFolder && !state.needsManagePermission) FloatingActionButton(
             onClick = { viewModel.newNote() },
             containerColor = MdColors.Accent,
             contentColor = MdColors.Background,
@@ -266,15 +267,9 @@ private fun ListView(state: UiState, viewModel: AppViewModel) {
                             else viewModel.openNote(row.note)
                         },
                         onLongClick = { viewModel.toggleNoteSelection(row.note.path) },
-                        showMenu = state.noteMenuFor == row.note.path,
-                        onDismissMenu = { viewModel.closeNoteMenu() },
-                        onMove = { viewModel.startMove(row.note.path) },
-                        onCopy = { viewModel.startCopy(row.note.path) },
-                        onDelete = { viewModel.deleteToTrash(row.note.path) },
-                        onPin = { viewModel.togglePin(row.note.path) },
-                        onShare = { viewModel.shareNote(row.note) },
+                        onMore = if (selecting) null else ({ viewModel.openNoteMenu(row.note.path) }),
+                        menu = { NoteMenu(row.note, row.note.path in state.pinned, state.noteMenuFor == row.note.path, viewModel) },
                         onTagClick = { tag -> viewModel.setQuery("#$tag") },
-                        onSetRating = { rating -> viewModel.setRating(row.note.path, rating) },
                         modifier = itemAnim,
                     )
                 }
@@ -502,15 +497,10 @@ internal fun NoteCard(
     isSelected: Boolean = false,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    showMenu: Boolean,
-    onDismissMenu: () -> Unit,
-    onMove: () -> Unit,
-    onCopy: () -> Unit,
-    onDelete: () -> Unit,
-    onPin: () -> Unit = {},
-    onShare: () -> Unit = {},
+    /** Opens the note menu; null hides the menu button (e.g. while selecting). */
+    onMore: (() -> Unit)? = null,
+    menu: @Composable () -> Unit = {},
     onTagClick: (String) -> Unit = {},
-    onSetRating: (NoteRating?) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val titleText = note.title.ifBlank { "Untitled" }
@@ -565,18 +555,7 @@ internal fun NoteCard(
                     }
                     Spacer(Modifier.width(6.dp))
                 }
-                Text(
-                    when {
-                        // Frontmatter dates are UTC midnight — divisible by 86400000; show date only
-                        note.createdMillis > 0L && note.createdMillis % 86_400_000L == 0L ->
-                            formatDateOnly(note.createdMillis)
-                        // File birth time (has a real time component); show full datetime
-                        note.createdMillis > 0L -> formatDate(note.createdMillis)
-                        else -> formatDate(note.modifiedMillis)
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MdColors.MetaText,
-                )
+                Text(noteDate(note), style = MaterialTheme.typography.bodySmall, color = MdColors.MetaText)
                 if (idNumber > 0) {
                     Spacer(Modifier.width(6.dp))
                     Text(
@@ -599,6 +578,11 @@ internal fun NoteCard(
                             .padding(horizontal = 3.dp, vertical = 0.dp)
                     ) {
                         Text("#${noteRating.key}", fontSize = 9.sp, color = rc, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                if (onMore != null) {
+                    IconButton(onClick = onMore, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Outlined.MoreVert, "Note menu", tint = MdColors.OnSurfaceDim, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -634,49 +618,7 @@ internal fun NoteCard(
             }
         }
         }
-        DropdownMenu(
-            expanded = showMenu,
-            onDismissRequest = onDismissMenu,
-            modifier = Modifier.background(MdColors.SurfaceHi),
-        ) {
-            DropdownMenuItem(text = { Text(if (pinned) "Unpin" else "Pin", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.PushPin, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onPin)
-            DropdownMenuItem(text = { Text("Share", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.Share, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onShare)
-            DropdownMenuItem(text = { Text("Move to…", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.MoveToInbox, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onMove)
-            DropdownMenuItem(text = { Text("Copy to…", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.ContentCopy, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onCopy)
-            DropdownMenuItem(text = { Text("Delete", color = MdColors.OnSurface) },
-                leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MdColors.OnSurfaceDim) },
-                onClick = onDelete)
-            HorizontalDivider(color = MdColors.Divider)
-            for (r in NoteRating.entries) {
-                val isCurrent = note.rating == r
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            r.displayName,
-                            color = if (isCurrent) MdColors.ratingColor(r) else MdColors.OnSurface,
-                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
-                        )
-                    },
-                    leadingIcon = {
-                        Box(
-                            Modifier
-                                .size(10.dp)
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(MdColors.ratingColor(r))
-                        )
-                    },
-                    onClick = { onSetRating(if (isCurrent) null else r) },
-                )
-            }
-        }
+        menu()
         if (isSelected) {
             Box(
                 Modifier
@@ -695,6 +637,46 @@ internal fun NoteCard(
                 )
             }
         }
+    }
+}
+
+/** The note menu, the same in list and collage view: pin, share, move, copy, delete and rating. */
+@Composable
+internal fun NoteMenu(note: Note, pinned: Boolean, expanded: Boolean, viewModel: AppViewModel) {
+    @Composable fun item(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, onClick: () -> Unit) =
+        DropdownMenuItem(text = { Text(label, color = MdColors.OnSurface) },
+            leadingIcon = { Icon(icon, null, tint = MdColors.OnSurfaceDim) }, onClick = onClick)
+    DropdownMenu(expanded = expanded, onDismissRequest = { viewModel.closeNoteMenu() }, modifier = Modifier.background(MdColors.SurfaceHi)) {
+        item(if (pinned) "Unpin" else "Pin", Icons.Outlined.PushPin) { viewModel.togglePin(note.path) }
+        item("Share", Icons.Outlined.Share) { viewModel.shareNote(note) }
+        item("Move to…", Icons.Outlined.MoveToInbox) { viewModel.startMove(note.path) }
+        item("Copy to…", Icons.Outlined.ContentCopy) { viewModel.startCopy(note.path) }
+        item("Delete", Icons.Outlined.Delete) { viewModel.deleteToTrash(note.path) }
+        HorizontalDivider(color = MdColors.Divider)
+        for (r in NoteRating.entries) {
+            val isCurrent = note.rating == r
+            DropdownMenuItem(
+                text = {
+                    Text(r.displayName, color = if (isCurrent) MdColors.ratingColor(r) else MdColors.OnSurface,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal)
+                },
+                leadingIcon = { Box(Modifier.size(10.dp).clip(RoundedCornerShape(5.dp)).background(MdColors.ratingColor(r))) },
+                onClick = { viewModel.setRating(note.path, if (isCurrent) null else r) },
+            )
+        }
+    }
+}
+
+/**
+ * The date shown on a note, the same in list and collage: the created date (front matter or file
+ * birth time), else the modified time. [short] drops the time of day (collage tiles are narrow).
+ */
+internal fun noteDate(note: Note, short: Boolean = false): String {
+    val ms = note.displayMillis
+    return when {
+        note.createdMillis > 0L && ms % 86_400_000L == 0L -> dateFmtDateOnly.format(Date(ms))  // front matter: a UTC day
+        short -> dateFmtLocalDay.format(Date(ms))
+        else -> formatDate(ms)
     }
 }
 
@@ -801,9 +783,6 @@ private fun EmptyNotesPlaceholder() {
     }
 }
 
-@androidx.compose.runtime.Composable
-internal fun EmptyNotesPlaceholderPreview() = EmptyNotesPlaceholder()
-
 @Composable
 private fun NoMatches(query: String) {
     Box(Modifier.fillMaxSize().padding(top = 48.dp), contentAlignment = Alignment.TopCenter) {
@@ -816,8 +795,8 @@ private val dateFmt = SimpleDateFormat("d/M/yy, h:mm a", Locale.getDefault())
 private val dateFmtDateOnly = SimpleDateFormat("d/M/yy", Locale.getDefault()).also {
     it.timeZone = java.util.TimeZone.getTimeZone("UTC")
 }
+private val dateFmtLocalDay = SimpleDateFormat("d/M/yy", Locale.getDefault())
 private fun formatDate(ms: Long): String = dateFmt.format(Date(ms)).lowercase()
-private fun formatDateOnly(ms: Long): String = dateFmtDateOnly.format(Date(ms))
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
@@ -829,14 +808,17 @@ internal fun TagRow(
 ) {
     // Reserved shape tags (#sentence/#line/#paragraph/#short/#long) are auto-maintained and
     // hidden from the user-facing chip list.
-    val userTags = tags.filter { it.lowercase() !in com.marsglorious.hashnote.data.AutoTags.RESERVED }
+    val shownFolderTag = virtualFolderTag?.takeIf { folderColor != null }
+    val userTags = tags.filter {
+        it.lowercase() !in com.marsglorious.hashnote.data.AutoTags.RESERVED && !it.equals(shownFolderTag, ignoreCase = true)
+    }
     androidx.compose.foundation.layout.FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         // Virtual folder hashtag shown first so folder membership reads by colour.
-        if (virtualFolderTag != null && folderColor != null) {
-            HashtagChip(virtualFolderTag, folderColor, fontSize = 10.sp) { onTagClick(virtualFolderTag) }
+        if (shownFolderTag != null && folderColor != null) {
+            HashtagChip(shownFolderTag, folderColor, fontSize = 10.sp) { onTagClick(shownFolderTag) }
         }
         // Show up to 4 tags; "+N" chip if more
         val visible = userTags.take(4)
@@ -913,36 +895,11 @@ internal fun highlight(text: String, positions: List<Int>): AnnotatedString {
     }
 }
 
-/**
- * Extract a human-readable path from a note path string. For plain file paths
- * (the new default) this returns the path directly, trimming the storage root prefix
- * so the user sees a short relative path. Handles legacy SAF content:// URIs for
- * users migrating from old data.
- */
-internal fun absolutePathFromUri(uriString: String): String {
-    // Plain file path — extract a user-friendly relative portion.
-    if (uriString.startsWith("/")) {
-        // Strip common storage prefixes to show a shorter path.
-        val storageRoot = "/storage/emulated/0/"
-        val sdcardRoot = "/sdcard/"
-        return when {
-            uriString.startsWith(storageRoot) -> "/" + uriString.removePrefix(storageRoot).trimStart('/')
-            uriString.startsWith(sdcardRoot) -> "/" + uriString.removePrefix(sdcardRoot).trimStart('/')
-            else -> uriString
-        }
-    }
-    // Legacy SAF URI fallback.
-    val docMarker = "/document/"
-    val treeMarker = "/tree/"
-    val idStart = when {
-        uriString.contains(docMarker) -> uriString.indexOf(docMarker) + docMarker.length
-        uriString.contains(treeMarker) -> uriString.indexOf(treeMarker) + treeMarker.length
-        else -> return "/"
-    }
-    val docId = android.net.Uri.decode(uriString.substring(idStart))
-    val colon = docId.indexOf(':')
-    val rel = if (colon >= 0) docId.substring(colon + 1) else docId
-    return "/" + rel.trimStart('/')
+/** The note's path as shown under it: the shared-storage prefix trimmed. */
+internal fun absolutePathFromUri(path: String): String = when {
+    path.startsWith("/storage/emulated/0/") -> "/" + path.removePrefix("/storage/emulated/0/").trimStart('/')
+    path.startsWith("/sdcard/") -> "/" + path.removePrefix("/sdcard/").trimStart('/')
+    else -> path
 }
 
 private sealed class Row {

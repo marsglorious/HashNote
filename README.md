@@ -1,6 +1,6 @@
 # HashNote
 
-A dark-themed Android Markdown note-taking app. Compose UI with a Kotlin core for parsing, format toggling, and SQLite search. Notes live as plain `.md` files in a user-chosen folder.
+A dark-themed Android Markdown note-taking app (Kotlin, Jetpack Compose). Notes live as plain `.md` files in a folder you choose; a SQLite index makes search fast and is rebuilt from the files.
 
 **Current version:** see `versionName` in `app/app/build.gradle.kts`.
 
@@ -10,24 +10,23 @@ A dark-themed Android Markdown note-taking app. Compose UI with a Kotlin core fo
 
 | Doc | Purpose |
 |---|---|
-| [`docs/HANDOVER.md`](docs/HANDOVER.md) | **Start here** if you're a new maintainer or AI session — toolchain paths, build matrix, gotchas, recipes |
-| [`docs/OVERVIEW.md`](docs/OVERVIEW.md) | Full architecture, data flow, decisions log, release history |
-| [`docs/BUILD.md`](docs/BUILD.md) | Build and publish steps |
+| [`docs/PLAN.md`](docs/PLAN.md) | **How the app works**: who owns the text, the one save path, the one search, file names, tags, classes |
+| [`docs/HANDOVER.md`](docs/HANDOVER.md) | Toolchain, build, publish, rules that are easy to break |
+| [`docs/TESTING.md`](docs/TESTING.md) | The test layers and the phone test app |
 
 ## Layout
 
 ```
 app/          Android Gradle project (Kotlin + Jetpack Compose)
   app/        Gradle module root (canonical build: cd app && ./gradlew)
-docs/         HANDOVER, OVERVIEW, BUILD
+docs/         PLAN, HANDOVER, TESTING
 scripts/      final_export (publish APK to /var/www/d/)
-deploy.sh     Bump version + build + publish in one step
 ```
 
 ## Quick build
 
 ```bash
-export JAVA_HOME=/nix/store/m7b7n4qvzy5f9fdy1jlrdi1jghz1psw5-openjdk-headless-21.0.12+2/lib/openjdk
+export JAVA_HOME=$(ls -d /nix/store/*openjdk-headless-21*/lib/openjdk | head -1)
 cd app
 ./gradlew testDebugUnitTest verifyPaparazziDebug assembleRelease
 ```

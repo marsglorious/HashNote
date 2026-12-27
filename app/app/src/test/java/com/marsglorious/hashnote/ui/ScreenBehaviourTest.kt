@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.test.core.app.ApplicationProvider
@@ -15,7 +16,6 @@ import com.marsglorious.hashnote.App
 import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.NoteRepository
 import com.marsglorious.hashnote.data.TreeSnapshot
-import com.marsglorious.hashnote.real.KnownBug
 import com.marsglorious.hashnote.real.KnownBugRule
 import com.marsglorious.hashnote.ui.editor.EditorScreen
 import com.marsglorious.hashnote.ui.list.NoteListScreen
@@ -55,13 +55,11 @@ class ScreenBehaviourTest {
         query = query, searchedQuery = query, tree = TreeSnapshot(notes, emptyList()), visibleNotes = visible,
     )
 
-    @KnownBug("The + (new note) button shows before a folder is chosen; tapping it fails and raises the crash banner")
     @Test fun newNoteButton_hiddenUntilAFolderIsChosen() {
         compose.setContent { HashNoteTheme { NoteListScreen(UiState(folderKnown = true, hasFolder = false), vm) } }
         compose.onAllNodesWithContentDescription("New note").assertCountEquals(0)
     }
 
-    @KnownBug("The + button also shows on the 'Files access required' screen")
     @Test fun newNoteButton_hiddenWhilePermissionIsMissing() {
         compose.setContent { HashNoteTheme { NoteListScreen(UiState(folderKnown = true, hasFolder = true, needsManagePermission = true), vm) } }
         compose.onAllNodesWithContentDescription("New note").assertCountEquals(0)
@@ -74,10 +72,24 @@ class ScreenBehaviourTest {
         assertEquals("some 'no results' text is shown", true, hits > 0)
     }
 
-    @KnownBug("A note tagged with its own folder's name shows the same tag chip twice (#work #work)")
     @Test fun folderTagAndSameUserTag_shownOnce() {
         compose.setContent { HashNoteTheme { TagRow(tags = listOf("work"), virtualFolderTag = "work", folderColor = Color.Blue) } }
         compose.onAllNodesWithText("#work").assertCountEquals(1)
+    }
+
+    @Test fun listView_noteMenuButton_reachesPinShareCopyAndRating() {
+        val n = note("Milk")
+        compose.setContent { HashNoteTheme { NoteListScreen(listState(listOf(n)), vm) } }
+        compose.onAllNodesWithContentDescription("Note menu").assertCountEquals(1)
+        compose.onAllNodesWithContentDescription("Note menu")[0].performClick()
+        compose.waitForIdle()
+        assertEquals(n.path, vm.uiState.value.noteMenuFor)
+    }
+
+    @Test fun listView_openMenu_hasPinShareCopyAndRatings() {
+        val n = note("Milk")
+        compose.setContent { HashNoteTheme { NoteListScreen(listState(listOf(n)).copy(noteMenuFor = n.path), vm) } }
+        for (label in listOf("Pin", "Share", "Copy to…", "Move to…", "Good", "Junk")) compose.onNodeWithText(label).assertExists()
     }
 
     @Test fun reservedShapeTags_neverShownAsChips() {

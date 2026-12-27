@@ -71,8 +71,6 @@ class EditorHistory(private val limit: Int = 100) {
         return next
     }
 
-    fun snapshot(): EditorSnapshot = current
-
     companion object {
         fun safeRange(tfv: TextFieldValue): IntRange {
             val s = min(tfv.selection.start, tfv.selection.end)

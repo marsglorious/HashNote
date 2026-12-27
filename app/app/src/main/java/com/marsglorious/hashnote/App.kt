@@ -16,20 +16,7 @@ open class App : Application() {
     var searchIndex: SearchIndex? = null
         private set
 
-    var indexError: Throwable? = null
-        private set
-
-    private var _repository: NoteRepository? = null
-    val repository: NoteRepository
-        get() = _repository ?: NoteRepository(this, searchIndex).also { _repository = it }
-
-    /**
-     * Test-only injection point. Lets instrumented tests swap in a NoteRepository whose
-     * FileStore is backed by a real on-device directory (no SAF picker, no caching) so
-     * end-to-end bug repros can drive the production AppViewModel against a known fs.
-     */
-    @androidx.annotation.VisibleForTesting
-    fun setRepositoryForTest(repo: NoteRepository) { _repository = repo }
+    val repository: NoteRepository by lazy { NoteRepository(this, searchIndex) }
 
     override fun onCreate() {
         super.onCreate()
@@ -38,7 +25,6 @@ open class App : Application() {
             val dbPath = File(filesDir, DB_NAME).absolutePath
             searchIndex = SearchIndex(dbPath)
         } catch (t: Throwable) {
-            indexError = t
             CrashReporter.report(this, "SearchIndex.init", t)
             searchIndex = null
         }

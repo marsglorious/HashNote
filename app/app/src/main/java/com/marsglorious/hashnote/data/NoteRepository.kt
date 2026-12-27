@@ -235,7 +235,7 @@ internal fun isNoteFile(name: String) =
     name.endsWith(".md", ignoreCase = true) || name.endsWith(".txt", ignoreCase = true)
 
 /**
- * Pick the best creation timestamp for a note's FTS entry.
+ * Pick the best creation timestamp for a note.
  * Priority: frontmatter `created` > caller-supplied existing value > file birth time.
  * Extracting this as a named function makes it directly testable — without it,
  * a regression in write() or readNote() silently resets the displayed date to mtime.
