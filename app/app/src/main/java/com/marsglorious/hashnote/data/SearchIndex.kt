@@ -64,6 +64,14 @@ class SearchIndex(dbPath: String) {
         db.replace("notes", null, values) // INSERT OR REPLACE keyed on path
     }
 
+    /** A note moved or was renamed: keep its row (body, dates) under the new path. */
+    @Synchronized
+    fun move(from: String, to: String, parent: String, title: String) {
+        val values = ContentValues().apply { put("path", to); put("parent", parent); put("title", title) }
+        db.delete("notes", "path = ?", arrayOf(to))
+        db.update("notes", values, "path = ?", arrayOf(from))
+    }
+
     @Synchronized
     fun delete(path: String) {
         db.delete("notes", "path = ?", arrayOf(path))

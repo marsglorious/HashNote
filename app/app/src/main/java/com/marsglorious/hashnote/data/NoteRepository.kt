@@ -234,141 +234,92 @@ open class NoteRepository(
             }
         }
 
-    open suspend fun create(parentFolder: String?): Pair<String, String>? = withContext(io) {
-        val root = fs.getRootFile() ?: return@withContext null
-        val target: File = if (parentFolder.isNullOrBlank() || parentFolder == root.absolutePath) root
-            else File(parentFolder).takeIf { it.isDirectory } ?: root
-        // Default name "Untitled.md", deduped on collision.
-        var name = "Untitled"
-        var i = 2
-        while (File(target, "$name.md").exists()) { name = "Untitled $i"; i++; if (i > 999) break }
-        val doc = fs.createMarkdown(target, name) ?: return@withContext null
-        doc.absolutePath to target.absolutePath
+    /** Every note-file change runs here: one at a time, off the main thread. */
+    private suspend fun <T> locked(block: suspend () -> T): T = fileMutex.withLock { withContext(io) { block() } }
+
+    /** Make an empty "Untitled.md" ("Untitled 2.md", …) in [parentFolder] or the root. */
+    open suspend fun create(parentFolder: String?): Pair<String, String>? = locked {
+        val root = fs.getRootFile() ?: return@locked null
+        val target = parentFolder?.let { File(it) }?.takeIf { it.isDirectory } ?: root
+        for (i in 1..999) {
+            val f = File(target, if (i == 1) "Untitled.md" else "Untitled $i.md")
+            if (runCatching { f.createNewFile() }.getOrDefault(false)) return@locked f.absolutePath to target.absolutePath
+        }
+        null
     }
 
-    open suspend fun moveToTrash(noteUri: String, parentUri: String): Boolean = withContext(io) {
-        val tag = "HashNote.moveToTrash"
-        val root = fs.getRootFile()
-            ?: run { android.util.Log.w(tag, "no root folder"); return@withContext false }
-        val trash = findTrashFolder(root)
-            ?: fs.ensureSubfolder(root, TRASH_FOLDER_NAME)
-            ?: run {
-                android.util.Log.w(tag, "could not create $TRASH_FOLDER_NAME in ${root.absolutePath}")
-                return@withContext false
-            }
-        val sourceFile = File(noteUri)
-        val result = fs.moveFile(sourceFile, trash)
-        if (result == null) {
-            // Try resolving parent from file directly
-            val freshParent = sourceFile.parentFile
-            val result2 = if (freshParent != null && freshParent != File(parentUri)) {
-                fs.moveFile(sourceFile, trash)
-            } else null
-            if (result2 == null) {
-                android.util.Log.w(tag, "moveFile returned null for $noteUri")
-                return@withContext false
-            }
-        }
-        val srcStill = sourceFile.exists()
-        val destFile = File(trash, sourceFile.name)
-        val destReadable = destFile.exists() && destFile.canRead()
-        if (srcStill || !destReadable) {
-            android.util.Log.w(tag, "post-move verify failed: srcStill=$srcStill destReadable=$destReadable")
-            return@withContext false
-        }
-        runCatching { index?.delete(noteUri) }
+    /** Move a note into Trash, under a free name. Returns false (and changes nothing) on failure. */
+    open suspend fun moveToTrash(path: String): Boolean = locked {
+        val root = fs.getRootFile() ?: return@locked false
+        val trash = findTrashFolder(root) ?: fs.ensureSubfolder(root, TRASH_FOLDER_NAME) ?: return@locked false
+        fs.moveNoClobber(File(path), trash) ?: return@locked false
+        runCatching { index?.delete(path) }
         true
     }
 
-    open suspend fun restoreFromTrash(noteUri: String): Boolean = withContext(io) {
-        val root = fs.getRootFile() ?: return@withContext false
-        val trash = findTrashFolder(root) ?: return@withContext false
-        val sourceFile = File(noteUri)
-        fs.moveFile(sourceFile, root) ?: return@withContext false
+    /** Move a trashed note back to the notes folder, under a free name. */
+    open suspend fun restoreFromTrash(path: String): Boolean = locked {
+        val root = fs.getRootFile() ?: return@locked false
+        val restored = fs.moveNoClobber(File(path), root) ?: return@locked false
+        indexFile(restored, 0L)
         true
     }
 
-    open suspend fun deletePermanently(noteUri: String): Boolean = withContext(io) {
-        val ok = fs.deleteFile(noteUri)
-        if (ok) runCatching { index?.delete(noteUri) }
+    open suspend fun deletePermanently(path: String): Boolean = locked {
+        val ok = fs.deleteFile(path)
+        if (ok) runCatching { index?.delete(path) }
         ok
     }
 
-    open suspend fun moveTo(noteUri: String, parentUri: String, targetFolderUri: String): Boolean = withContext(io) {
-        val targetDir = File(targetFolderUri).takeIf { it.isDirectory } ?: return@withContext false
-        val sourceFile = File(noteUri)
-        val moved = fs.moveFile(sourceFile, targetDir) != null
-        if (!moved) {
-            // Try finding the actual parent from the file's current location
-            val currentParent = sourceFile.parentFile
-            if (currentParent != null && currentParent.absolutePath != parentUri) {
-                val retried = fs.moveFile(sourceFile, targetDir) != null
-                if (retried) {
-                    runCatching { index?.delete(noteUri) }
-                    return@withContext true
-                }
-            }
-        }
-        if (moved) runCatching { index?.delete(noteUri) }
-        moved
+    /** Move a note into [targetFolder], under a free name. Returns the new path, or null. */
+    open suspend fun moveTo(path: String, targetFolder: String): String? = locked {
+        val targetDir = File(targetFolder).takeIf { it.isDirectory } ?: return@locked null
+        val moved = fs.moveNoClobber(File(path), targetDir) ?: return@locked null
+        runCatching { index?.move(path, moved.absolutePath, targetDir.absolutePath, titleFromFileName(moved.name)) }
+        moved.absolutePath
     }
 
-    open suspend fun copyTo(noteUri: String, targetFolderUri: String): Boolean = withContext(io) {
-        val targetDir = File(targetFolderUri).takeIf { it.isDirectory } ?: return@withContext false
-        fs.copyFile(File(noteUri), targetDir) != null
+    open suspend fun copyTo(path: String, targetFolder: String): Boolean = locked {
+        val targetDir = File(targetFolder).takeIf { it.isDirectory } ?: return@locked false
+        val copy = fs.copyNoClobber(File(path), targetDir) ?: return@locked false
+        indexFile(copy, 0L)
+        true
     }
 
     /** Permanently delete every note in the trash folder. Returns the number removed. */
-    open suspend fun emptyTrash(): Int = withContext(io) {
-        val root = fs.getRootFile() ?: return@withContext 0
-        val trash = findTrashFolder(root) ?: return@withContext 0
-        var removed = 0
-        for (doc in trash.listFiles() ?: emptyArray()) {
-            if (!doc.isFile) continue
-            if (fs.deleteFile(doc.absolutePath)) {
-                runCatching { index?.delete(doc.absolutePath) }
-                removed++
-            }
-        }
-        removed
+    open suspend fun emptyTrash(): Int = locked {
+        val root = fs.getRootFile() ?: return@locked 0
+        val trash = findTrashFolder(root) ?: return@locked 0
+        trash.listFiles().orEmpty().count { it.isFile && fs.deleteFile(it.absolutePath) }
     }
 
     /**
-     * Rename the note's file to match its title. Returns the (possibly new) path.
+     * Rename the note's file to [title] (cleaned, cut to fit). Keeps a "Name (2)" style name
+     * when the name is taken. Returns the new path (the old one if the name already fits),
+     * or null if the rename failed.
      */
-    open suspend fun renameToMatchTitle(
-        currentUri: String, parent: String, desiredTitle: String,
-        existingCreatedMillis: Long = 0L,
-    ): String = fileMutex.withLock { withContext(io) {
-        val current = File(currentUri)
-        if (!current.exists()) return@withContext currentUri
-        val currentName = current.name
-        val ext = if (currentName.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
-        val base = sanitizeFileName(desiredTitle)
-        val desiredName = "$base$ext"
-        if (currentName.equals(desiredName, ignoreCase = true)) return@withContext currentUri
-        val parentDir = current.parentFile ?: return@withContext currentUri
-        var attempt = desiredName
-        var i = 2
-        while (File(parentDir, attempt).exists()) {
-            attempt = "$base ($i)$ext"; i++
-            if (i > 50) break
+    open suspend fun rename(path: String, title: String): String? = locked {
+        val current = File(path)
+        if (!current.exists()) return@locked null
+        val base = sanitizeFileName(title)
+        if (baseName(current.name) == base) return@locked path
+        val renamed = fs.moveNoClobber(current, current.parentFile ?: return@locked null, base) ?: return@locked null
+        if (renamed.absolutePath != path) {
+            runCatching { index?.move(path, renamed.absolutePath, renamed.parent, titleFromFileName(renamed.name)) }
         }
-        val renamed = fs.renameFile(current, attempt) ?: return@withContext currentUri
-        val newPath = renamed.absolutePath
-        val idx = index
-        if (idx != null) {
-            runCatching { idx.delete(currentUri) }
-            val text = fs.readText(newPath)
-            val meta = extractMeta(newPath, parent, attempt, text, System.currentTimeMillis())
-            val effectiveCreated = resolveCreatedMillis(meta.createdMillis, existingCreatedMillis, newPath)
-            runCatching {
-                idx.upsert(meta.path, meta.parent, titleFromFileName(attempt), text, meta.label, meta.tags,
-                           meta.modifiedMillis, effectiveCreated)
-            }
+        renamed.absolutePath
+    }
+
+    /** Read [file] and store it in the index. */
+    private fun indexFile(file: File, existingCreated: Long) {
+        val idx = index ?: return
+        val text = fs.readTextOrNull(file.absolutePath) ?: return
+        val meta = extractMeta(file.absolutePath, file.parent ?: "", file.name, text, file.lastModified())
+        runCatching {
+            idx.upsert(meta.path, meta.parent, titleFromFileName(file.name), text, meta.label, meta.tags,
+                meta.modifiedMillis, resolveCreatedMillis(meta.createdMillis, existingCreated, file.absolutePath))
         }
-        newPath
-    } }
+    }
 
     /** Create a folder under the root, returning its path string for optimistic UI updates. */
     suspend fun createFolderReturningUri(name: String): String? = withContext(io) {
@@ -389,9 +340,7 @@ internal fun sanitizeFileName(name: String, fallback: String = "Untitled"): Stri
         .replace(Regex("\\s+"), " ")
         .trim()
         .trimStart('.')
-        .trimEnd('.', ' ')
-        .take(120)
-    return cleaned.ifBlank { fallback }
+    return truncateUtf8(cleaned, MAX_BASE_BYTES).trimEnd('.', ' ').ifBlank { fallback }
 }
 
 internal fun isNoteFile(name: String) =

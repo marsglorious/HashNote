@@ -28,7 +28,7 @@ import java.util.concurrent.Executors
 
 /**
  * Runs the phone self-test suite on the JVM, small (10 and 40 notes, no screens), to prove the
- * engine itself works before it ships: every non-known-bug check passes, known bugs reproduce,
+ * engine itself works before it ships: every check passes, no case is still marked as a known bug once fixed,
  * the sandbox is deleted afterwards, and a "real notes" folder next to it is never touched.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -56,7 +56,7 @@ class SelfTestEngineTest {
 
         val failed = report.results.filter { it.status == Status.FAIL }
         assertTrue("unexpected failures:\n" + failed.joinToString("\n") { "${it.name}: ${it.detail}" }, failed.isEmpty())
-        assertTrue("known bugs reproduce", report.count(Status.KNOWN_BUG) >= 8)
+        assertEquals("a known bug no longer happens: remove its marker\n$text", 0, report.count(Status.KNOWN_BUG_NOT_SEEN))
         assertTrue(text.contains("RESULT:"))
         assertTrue(text.contains("cold start"))
         assertEquals("sandbox removed", 0, base.listFiles()!!.count { it.name.startsWith("hashnote-selftest-") })

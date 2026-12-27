@@ -1317,7 +1317,7 @@ class AppViewModel(
                 val renamedUri: String? = if (wrote && titleChanged && titleText.isNotBlank()) {
                     // Blank title → leave the file name as-is (default "Untitled" notes open
                     // with an empty field; closing without typing must not rename the file).
-                    runCatching { repo.renameToMatchTitle(path, parent, titleText, existingCreated) }
+                    runCatching { repo.rename(path, titleText) }
                         .onFailure { CrashReporter.report(app, "closeEditor.rename.throw", it) }
                         .getOrNull()
                 } else null
@@ -1566,13 +1566,13 @@ class AppViewModel(
         }
         viewModelScope.launch {
             val ok = when (task) {
-                is FolderPickerTask.Move -> repo.moveTo(task.noteUri, task.noteParent, targetFolderUri)
+                is FolderPickerTask.Move -> repo.moveTo(task.noteUri, targetFolderUri) != null
                 is FolderPickerTask.Copy -> repo.copyTo(task.noteUri, targetFolderUri)
                 is FolderPickerTask.MoveMany -> {
                     var allOk = true
                     for (path in task.paths) {
                         val parent = manyParents[path] ?: continue
-                        if (!repo.moveTo(path, parent, targetFolderUri)) allOk = false
+                        if (repo.moveTo(path, targetFolderUri) == null) allOk = false
                     }
                     allOk
                 }
@@ -1600,7 +1600,7 @@ class AppViewModel(
             )
         }
         viewModelScope.launch {
-            val moved = repo.moveToTrash(noteUri, parent)
+            val moved = repo.moveToTrash(noteUri)
             if (!moved) {
                 // Optimistic remove lied to the user — put the note back so it isn't lost
                 // from view, and report so the failure is visible.
@@ -1670,7 +1670,7 @@ class AppViewModel(
                 val note = notesByPath[path]
                     ?: repo.cachedNotes().firstOrNull { it.path == path }
                 if (note == null) { unsuppressPath(path); continue }
-                val moved = repo.moveToTrash(path, note.parent)
+                val moved = repo.moveToTrash(path)
                 if (!moved) {
                     unsuppressPath(path)
                     anyFailed = true

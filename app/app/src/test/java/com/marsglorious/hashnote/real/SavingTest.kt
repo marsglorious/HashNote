@@ -239,7 +239,6 @@ class SavingTest : RealStackTest() {
         assertEquals("second list", file("Shopping (2).md").readText())
     }
 
-    @KnownBug("Changing only the letter case of a title (shopping -> Shopping) is ignored; the file keeps the old name")
     @Test fun renameCaseOnly_isApplied() = test {
         put("shopping.md", "list", OLD)
         val vm = newVm(); load(vm)
@@ -248,7 +247,6 @@ class SavingTest : RealStackTest() {
         assertEquals(listOf("Shopping"), vm.uiState.value.tree.notes.map { it.title })
     }
 
-    @KnownBug("A long title in Chinese/Japanese/emoji is cut to 120 characters, which is over the 255-byte file name limit, so the rename silently fails and the title is lost")
     @Test fun renameLongNonLatinTitle_isAppliedTruncated() = test {
         put("Untitled.md", "body", OLD)
         val vm = newVm(); load(vm)
@@ -305,7 +303,6 @@ class SavingTest : RealStackTest() {
         assertTrue(vm.uiState.value.trashNotes.isEmpty())
     }
 
-    @KnownBug("Restoring a note whose name already exists overwrites the existing note (data loss)")
     @Test fun restoreWhenNameTaken_keepsBothNotes() = test {
         put("Plan.md", "old plan", OLD)
         val vm = newVm(); load(vm)
@@ -318,7 +315,6 @@ class SavingTest : RealStackTest() {
         assertEquals("both notes must survive", listOf("new plan", "old plan"), bodies)
     }
 
-    @KnownBug("Deleting a note with the same name as one already in Trash overwrites the trashed note (data loss)")
     @Test fun deleteTwoNotesWithSameName_bothKeptInTrash() = test {
         put("Todo.md", "first todo", OLD)
         put("Work/Todo.md", "work todo", OLDER)
@@ -345,7 +341,6 @@ class SavingTest : RealStackTest() {
         assertEquals(listOf("Recipe"), vm.visibleTitles())
     }
 
-    @KnownBug("Moving a note into a folder that already has a note with the same name overwrites that note (data loss)")
     @Test fun moveWhenNameTakenInTarget_keepsBothNotes() = test {
         put("Ideas.md", "root ideas", OLD)
         put("Work/Ideas.md", "work ideas", OLDER)

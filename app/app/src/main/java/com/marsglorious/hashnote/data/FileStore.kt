@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.File
+import java.nio.file.Files
 
 private val Context.dataStore by preferencesDataStore(name = "hashnote_prefs")
 
@@ -38,48 +39,55 @@ open class FileStore(private val ctx: Context) {
     open fun readTextOrNull(path: String): String? =
         runCatching { File(path).readText() }.getOrNull()
 
-    open fun readText(path: String): String =
-        runCatching { File(path).readText() }.getOrDefault("")
-
     open fun writeText(path: String, text: String): Boolean =
         runCatching { File(path).writeText(text); true }.getOrDefault(false)
-
-    open fun createMarkdown(parent: File, fileName: String): File? {
-        val safe = sanitizeFileName(fileName)
-        return runCatching {
-            File(parent, "$safe.md").also { it.createNewFile() }
-        }.getOrNull()
-    }
 
     open fun ensureSubfolder(parent: File, name: String): File? {
         val dir = File(parent, name)
         return if (dir.isDirectory || dir.mkdirs()) dir else null
     }
 
-    open fun moveFile(source: File, targetDir: File): File? {
-        val dest = File(targetDir, source.name)
-        if (source.renameTo(dest)) return dest
-        val copied = runCatching { source.copyTo(dest, overwrite = true) }.getOrNull() ?: return null
-        val sameLength = copied.exists() && copied.length() == source.length()
-        if (!sameLength || !source.delete()) {
-            // A failed delete would leave two copies. Drop the copy and keep the original.
-            runCatching { copied.delete() }
-            return null
-        }
-        return copied
-    }
-
-    open fun copyFile(source: File, targetDir: File): File? {
-        val dest = File(targetDir, source.name)
-        return runCatching { source.copyTo(dest, overwrite = false) }.getOrNull()
-    }
-
     open fun deleteFile(path: String): Boolean =
         runCatching { File(path).delete() }.getOrDefault(false)
 
-    open fun renameFile(file: File, newName: String): File? {
-        val dest = File(file.parent ?: return null, newName)
-        return if (file.renameTo(dest)) dest else null
+    /**
+     * Move (or rename) [source] into [targetDir] as "[base].ext", or "[base] (2).ext", … when that
+     * name is taken. Never replaces an existing file: Files.move without REPLACE_EXISTING fails
+     * instead, and the next free name is tried. A case-only rename goes through a temporary name,
+     * because phone storage ignores case. Returns the new file, or null if nothing moved.
+     */
+    open fun moveNoClobber(source: File, targetDir: File, base: String = baseName(source.name)): File? =
+        placeNoClobber(source, targetDir, base) { from, to ->
+            if (to.parentFile == from.parentFile && to.name.equals(from.name, ignoreCase = true) && to.exists()) {
+                if (!Files.isSameFile(from.toPath(), to.toPath())) throw java.nio.file.FileAlreadyExistsException(to.path)
+                val tmp = File(from.parentFile, ".${from.name}.${System.nanoTime()}.tmp")
+                Files.move(from.toPath(), tmp.toPath())
+                Files.move(tmp.toPath(), to.toPath())
+            } else {
+                Files.move(from.toPath(), to.toPath())
+            }
+        }
+
+    /** Copy [source] into [targetDir] under the first free name. Never replaces a file. */
+    open fun copyNoClobber(source: File, targetDir: File): File? =
+        placeNoClobber(source, targetDir, baseName(source.name)) { from, to -> Files.copy(from.toPath(), to.toPath()) }
+
+    private fun placeNoClobber(source: File, targetDir: File, base: String, op: (File, File) -> Unit): File? {
+        val ext = extOf(source.name)
+        for (n in 1..999) {
+            val dest = File(targetDir, numberedName(base, n, ext))
+            if (dest.absolutePath == source.absolutePath) return source
+            if (dest.exists() && !dest.name.equals(source.name, ignoreCase = true)) continue
+            try {
+                op(source, dest)
+                return dest
+            } catch (_: java.nio.file.FileAlreadyExistsException) {
+                continue
+            } catch (_: Exception) {
+                return null
+            }
+        }
+        return null
     }
 
     /**
@@ -99,7 +107,7 @@ open class FileStore(private val ctx: Context) {
         var dest = File(attachDir, "$baseName.$ext")
         var counter = 1
         while (dest.exists()) { dest = File(attachDir, "${baseName}_$counter.$ext"); counter++ }
-        ctx.contentResolver.openInputStream(uri)?.use { it.copyTo(dest.outputStream()) }
+        ctx.contentResolver.openInputStream(uri)?.use { input -> dest.outputStream().use { input.copyTo(it) } }
         if (dest.exists() && dest.length() > 0) dest.name else null
     }.getOrNull()
 }
@@ -118,3 +126,32 @@ fun safUriToFilePath(uri: Uri): String? = runCatching {
     if (volume == "primary") "${Environment.getExternalStorageDirectory()}/$rel"
     else null
 }.getOrNull()
+
+/** "Name" for "Name.md" / "Name.txt"; the whole name for anything else. */
+internal fun baseName(fileName: String): String = fileName.removeSuffix(extOf(fileName))
+
+/** ".md" or ".txt" (as written in [fileName]), or "" when it has neither. */
+internal fun extOf(fileName: String): String = when {
+    fileName.endsWith(".md", ignoreCase = true) -> fileName.takeLast(3)
+    fileName.endsWith(".txt", ignoreCase = true) -> fileName.takeLast(4)
+    else -> ""
+}
+
+internal fun numberedName(base: String, n: Int, ext: String) = if (n == 1) "$base$ext" else "$base ($n)$ext"
+
+/** File names may be at most 255 bytes. Leave room for " (999).txt". */
+internal const val MAX_BASE_BYTES = 240
+
+/** Cut [s] to at most [maxBytes] UTF-8 bytes without splitting a character. */
+internal fun truncateUtf8(s: String, maxBytes: Int): String {
+    var bytes = 0
+    var i = 0
+    while (i < s.length) {
+        val cp = s.codePointAt(i)
+        val len = when { cp < 0x80 -> 1; cp < 0x800 -> 2; cp < 0x10000 -> 3; else -> 4 }
+        if (bytes + len > maxBytes) break
+        bytes += len
+        i += Character.charCount(cp)
+    }
+    return s.substring(0, i)
+}

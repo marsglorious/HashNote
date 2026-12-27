@@ -375,7 +375,7 @@ class LogicChecksTest {
         val body = "# Hello\n\nunicode ☕ 日記\n"
         try {
             require(fs.writeText(f.absolutePath, body)) { "writeText returned false" }
-            expect(body, fs.readText(f.absolutePath))
+            expect(body, fs.readTextOrNull(f.absolutePath))
         } finally { f.delete() }
     }
 
@@ -384,63 +384,8 @@ class LogicChecksTest {
         val fs = FileStore(ctx)
         val ghost = File(ctx.cacheDir, "does-not-exist-${System.nanoTime()}.md").absolutePath
         require(fs.readTextOrNull(ghost) == null) { "expected null for missing file" }
-        expect("", fs.readText(ghost))
     }
 
-    /** File I/O: rename file */
-    @Test fun fileIORenameFile() {
-        val fs = FileStore(ctx)
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val src = File(dir, "rename-src-${System.nanoTime()}.md").also { it.writeText("hi") }
-        try {
-            val renamed = fs.renameFile(src, "renamed-${System.nanoTime()}.md")
-            require(renamed != null) { "renameFile returned null" }
-            require(renamed.exists()) { "renamed file missing" }
-            require(!src.exists()) { "original still exists after rename" }
-            renamed.delete()
-        } finally { src.delete() }
-    }
-
-    /** File I/O: move file to subdirectory */
-    @Test fun fileIOMoveFileToSubdirectory() {
-        val fs = FileStore(ctx)
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val src = File(dir, "move-${System.nanoTime()}.md").also { it.writeText("move me") }
-        val dest = File(dir, "subdir-${System.nanoTime()}").also { it.mkdirs() }
-        try {
-            val moved = fs.moveFile(src, dest)
-            require(moved != null) { "moveFile returned null" }
-            require(moved.exists()) { "moved file doesn't exist at dest" }
-            require(!src.exists()) { "source still exists after move" }
-            expect("move me", moved.readText())
-        } finally { src.delete(); dest.deleteRecursively() }
-    }
-
-    /** File I/O: copy preserves content, source intact */
-    @Test fun fileIOCopyPreservesContentSourceIntact() {
-        val fs = FileStore(ctx)
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val src = File(dir, "copy-src-${System.nanoTime()}.md").also { it.writeText("copied ☕") }
-        val dest = File(dir, "copy-dest-${System.nanoTime()}").also { it.mkdirs() }
-        try {
-            val copied = fs.copyFile(src, dest)
-            require(copied != null) { "copyFile returned null" }
-            require(src.exists()) { "source removed after copy" }
-            expect("copied ☕", copied.readText())
-        } finally { src.delete(); dest.deleteRecursively() }
-    }
-
-    /** File I/O: createMarkdown produces .md file */
-    @Test fun fileIOCreateMarkdownProducesMdFile() {
-        val fs = FileStore(ctx)
-        val dir = File(ctx.cacheDir, "selftest").apply { mkdirs() }
-        val f = fs.createMarkdown(dir, "TestNote")
-        try {
-            require(f != null) { "createMarkdown returned null" }
-            require(f.exists()) { "created file doesn't exist" }
-            require(f.name.endsWith(".md")) { "wrong extension: ${f.name}" }
-        } finally { f?.delete() }
-    }
 
     /** Quote: straight quotes + hyphen detected */
     @Test fun quoteStraightQuotesHyphenDetected() {

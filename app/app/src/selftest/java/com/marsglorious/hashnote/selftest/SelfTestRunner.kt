@@ -146,20 +146,17 @@ class SelfTestRunner(
             s.load(); s.open("Draft.md"); s.title("Shopping"); s.closeNote()
             expect("first", s.f("Shopping.md").readText()); expect("second", s.f("Shopping (2).md").readText())
         }
-        case("Storage", "Long Japanese title is applied as the file name",
-            known = "Title cut to 120 characters can exceed the 255-byte file name limit; the rename silently fails") {
+        case("Storage", "Long Japanese title is applied as the file name") {
             s.put("Untitled.md", "body", OLD); s.load()
             s.open("Untitled.md"); s.title("日本語のとても長いタイトル".repeat(12)); s.closeNote()
             check(s.dir.list()!!.any { it.startsWith("日本語のとても長いタイトル") }) { "still called Untitled" }
         }
-        case("Storage", "Case-only rename (shopping -> Shopping) is applied",
-            known = "Changing only letter case of a title is ignored") {
+        case("Storage", "Case-only rename (shopping -> Shopping) is applied") {
             s.put("lower.md", "x", OLD); s.load()
             s.open("lower.md"); s.title("Lower"); s.closeNote()
             check(s.dir.list()!!.contains("Lower.md")) { "file still named lower.md" }
         }
-        case("Storage", "Restore from trash when the name is taken keeps both",
-            known = "Restoring overwrites an existing note with the same name (data loss)") {
+        case("Storage", "Restore from trash when the name is taken keeps both") {
             s.put("Plan.md", "old plan", OLD); s.load()
             val n = s.note("Plan.md"); main { s.vm.deleteToTrash(n.path, n.parent) }; s.idle()
             s.put("Plan.md", "new plan", OLD + 1000); main { s.vm.refreshTree() }; s.idle()
@@ -168,13 +165,20 @@ class SelfTestRunner(
                 .map { it.readText() }.toList().sorted()
             expect(listOf("new plan", "old plan"), bodies)
         }
-        case("Storage", "Move into a folder that has the same name keeps both",
-            known = "Moving overwrites a same-named note in the target folder (data loss)") {
+        case("Storage", "Move into a folder that has the same name keeps both") {
             s.put("Ideas.md", "root ideas", OLD); s.put("Work/Ideas.md", "work ideas", OLD); s.load()
             val n = s.note("Ideas.md")
             main { s.vm.startMove(n.path, n.parent); s.vm.completeFolderPicker(s.f("Work").absolutePath) }; s.idle()
             val bodies = s.dir.walk().filter { it.isFile && it.name.startsWith("Ideas") }.map { it.readText() }.toList()
             expect(listOf("root ideas", "work ideas"), bodies.sorted())
+        }
+        case("Storage", "Trashing two notes with the same name keeps both in Trash") {
+            s.put("Todo.md", "first todo", OLD); s.put("Errands/Todo.md", "errand todo", OLD); s.load()
+            for (rel in listOf("Todo.md", "Errands/Todo.md")) {
+                val n = s.note(rel); main { s.vm.deleteToTrash(n.path, n.parent) }; s.idle()
+            }
+            val trashed = s.f("Trash").listFiles()!!.filter { it.name.startsWith("Todo") }.map { it.readText() }.sorted()
+            expect(listOf("errand todo", "first todo"), trashed)
         }
         case("Storage", "Note edited outside the app shows its new text after refresh",
             known = "External edits keep the old preview/tags in the list and the old text in search") {
