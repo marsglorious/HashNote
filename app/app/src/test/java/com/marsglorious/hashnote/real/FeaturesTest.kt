@@ -3,7 +3,7 @@ package com.marsglorious.hashnote.real
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.marsglorious.hashnote.data.FormatKind
-import com.marsglorious.hashnote.data.LengthTags
+import com.marsglorious.hashnote.data.AutoTags
 import com.marsglorious.hashnote.data.NoteRating
 import com.marsglorious.hashnote.viewmodel.ListViewMode
 import com.marsglorious.hashnote.viewmodel.Screen
@@ -184,37 +184,64 @@ class FeaturesTest : RealStackTest() {
         val tags = vm.uiState.value.hashtagSuggestions.map { it.tag.lowercase() }
         assertTrue("garden suggested: $tags", tags.contains("garden"))
         assertEquals("garden ranks first: $tags", "garden", tags.first())
-        assertTrue("reserved tags hidden: $tags", tags.none { it in LengthTags.RESERVED })
+        assertTrue("reserved tags hidden: $tags", tags.none { it in AutoTags.RESERVED })
         vm.closeHashtagPicker(); runCurrent()
         assertFalse(vm.uiState.value.hashtagPickerOpen)
     }
 
-    @Test fun shapeTagsAddedOnCloseAfterEdit() = test {
-        put("S.md", "Buy milk", OLD)
+    @Test fun shapeTagsAddedToANewNoteOnClose() = test {
         val vm = newVm(); load(vm)
-        open(vm, "S.md"); typeBody(vm, "."); close(vm)
+        vm.newNote(); advanceUntilIdle()
+        setTitle(vm, "S"); typeBody(vm, "Buy milk.")
+        close(vm)
         assertEquals("Buy milk.\n\n#sentence #short", file("S.md").readText())
     }
 
-    @KnownBug("Adding a hashtag after the shape tags, then closing, leaves the tag on its own indented line ('  #garden'); each later tag adds another such line")
-    @Test fun addingTagsOverSeveralEdits_keepsTagLinesClean() = test {
+    @Test fun shapeTagsKeptUpToDate_onlyOnTheTagLine() = test {
+        put("S.md", "Buy milk.  \n\n\n\n#sentence #short", OLD)
+        val vm = newVm(); load(vm)
+        open(vm, "S.md"); setBody(vm, "Buy milk.  \nGet eggs.\n\n\n\n#sentence #short"); close(vm)
+        assertEquals("Buy milk.  \nGet eggs.\n\n\n\n#paragraph #short", file("S.md").readText())
+    }
+
+    @Test fun editingANoteWithoutShapeTags_doesNotAddThem() = test {
         put("S.md", "Buy milk", OLD)
         val vm = newVm(); load(vm)
         open(vm, "S.md"); typeBody(vm, "."); close(vm)
+        assertEquals("Buy milk.", file("S.md").readText())
+    }
+
+    @Test fun addingTagsOverSeveralEdits_keepsTagLinesClean() = test {
+        put("S.md", "Buy milk.\n\n#sentence #short", OLD)
+        val vm = newVm(); load(vm)
         open(vm, "S.md"); vm.insertHashtag("garden"); runCurrent(); close(vm)
         open(vm, "S.md"); vm.insertHashtag("home"); runCurrent(); close(vm)
         val text = file("S.md").readText()
         assertTrue("both tags kept: $text", text.contains("#garden") && text.contains("#home"))
+        assertTrue("shape tags kept: $text", text.contains("#sentence #short"))
         assertTrue("no indented lines:\n$text", text.lines().none { it.isNotEmpty() && it.first().isWhitespace() })
+        assertEquals("one tag line:\n$text", 1, text.lines().count { it.startsWith("#") })
     }
 
-    @Test fun shapeTagsOff_noTagsAdded() = test {
-        put("S.md", "Buy milk", OLD)
+    @Test fun shapeTagsOff_noTagsAdded_andNoNoteIsRewritten() = test {
+        put("Tagged.md", "Old note.\n\n#sentence #short", OLD)
         val vm = newVm(); load(vm)
-        vm.setReservedLengthTags(false)
-        waitFor { fs.prefsSnapshot()[com.marsglorious.hashnote.viewmodel.AppViewModel.PREF_RESERVED_TAGS_VERSION] == "off" }
-        open(vm, "S.md"); typeBody(vm, "."); close(vm)
+        fs.resetCounts()
+        vm.setReservedLengthTags(false); advanceUntilIdle()
+        assertEquals("the switch itself rewrites nothing", 0, fs.writes.get())
+        vm.newNote(); advanceUntilIdle()
+        setTitle(vm, "S"); typeBody(vm, "Buy milk."); close(vm)
         assertEquals("Buy milk.", file("S.md").readText())
+        open(vm, "Tagged.md"); setBody(vm, "Old note, edited.\n\n#sentence #short #garden"); close(vm)
+        assertEquals("Old note, edited.\n\n#garden", file("Tagged.md").readText())
+    }
+
+    @Test fun quoteTagTheUserRemoved_staysRemoved() = test {
+        put("Q.md", "\"Stay hungry, stay foolish\" - Steve Jobs\n\n#quote #SteveJobs", OLD)
+        val vm = newVm(); load(vm)
+        open(vm, "Q.md"); setBody(vm, "\"Stay hungry, stay foolish\" - Steve Jobs"); close(vm)
+        open(vm, "Q.md"); typeBody(vm, "!"); close(vm)
+        assertEquals("\"Stay hungry, stay foolish\" - Steve Jobs!", file("Q.md").readText())
     }
 
     @Test fun quoteAttribution_addsAuthorTagOnClose() = test {

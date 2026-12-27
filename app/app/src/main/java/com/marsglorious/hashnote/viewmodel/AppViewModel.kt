@@ -19,7 +19,7 @@ import com.marsglorious.hashnote.data.extractMeta
 import com.marsglorious.hashnote.data.titleFromFileName
 import com.marsglorious.hashnote.data.stableDisplayDesc
 import com.marsglorious.hashnote.data.FormatKind
-import com.marsglorious.hashnote.data.LengthTags
+import com.marsglorious.hashnote.data.AutoTags
 import com.marsglorious.hashnote.data.NoteRating
 import com.marsglorious.hashnote.data.applyRatingToBody
 import com.marsglorious.hashnote.update.UpdateUrls
@@ -273,13 +273,6 @@ class AppViewModel(
     private var refreshJob: Job? = null
     private var enrichJob: Job? = null
     private var searchJob: Job? = null
-    private var quoteTagScanDone = false
-    private var reservedTagScanDone = false
-    private var startedUp = false
-    // True until the current notes folder has been indexed once. While it is true the
-    // background passes that rewrite note files (quote tags, shape tags) do not run, so the
-    // first launch on an existing folder only reads the notes and builds the index.
-    private var indexOnlySession = false
     // URIs the user has explicitly removed (deleted or moved) but the SAF walk may
     // still surface for a short while due to provider listing cache. mergeSnapshot
     // suppresses these so the deleted/moved note doesn't get resurrected into the UI.
@@ -314,14 +307,10 @@ class AppViewModel(
 
     fun bootstrap(@Suppress("UNUSED_PARAMETER") ctx: Context) {
         com.marsglorious.hashnote.OrderDebugLogger.startRun(app)
-        // Gates the once-per-launch reserved-tag pass to real app startup, so unit tests that
-        // drive refreshTree() directly don't trigger its DataStore/file I/O.
-        startedUp = true
         viewModelScope.launch {
             loadPersistedUiPrefs()
             val folderPath = repo.fs.getFolderPath()
             val hasFolder = folderPath != null
-            indexOnlySession = folderPath == null || repo.fs.getPref(PREF_INDEXED_FOLDER) != folderPath
             // Permission is checked separately from hasFolder so the folder choice is
             // remembered across restarts even when MANAGE_EXTERNAL_STORAGE hasn't been
             // granted yet. Without this split, storagePermissionGranted() returning false
@@ -494,16 +483,10 @@ class AppViewModel(
         viewModelScope.launch { repo.fs.setPref(PREF_SHOW_LOCATION, show.toString()) }
     }
 
+    /** Shape tags on or off for future edits. No note is rewritten by this switch. */
     fun setReservedLengthTags(enabled: Boolean) {
         _ui.update { it.copy(reservedLengthTagsEnabled = enabled) }
-        viewModelScope.launch {
-            repo.fs.setPref(PREF_RESERVED_TAGS, enabled.toString())
-            // Re-run the whole-tree pass: add/correct tags when turning on, strip them when off.
-            // Clear the version stamp so the pass isn't skipped as "already processed".
-            repo.fs.setPref(PREF_RESERVED_TAGS_VERSION, "")
-            reservedTagScanDone = false
-            processReservedLengthTags(enabled)
-        }
+        viewModelScope.launch { repo.fs.setPref(PREF_RESERVED_TAGS, enabled.toString()) }
     }
 
     fun setShowHashtagScoreDetails(show: Boolean) {
@@ -515,7 +498,6 @@ class AppViewModel(
         viewModelScope.launch {
             val previous = runCatching { repo.fs.getFolderPath() }.getOrNull()
             repo.fs.saveFolderPath(path)
-            if (repo.fs.getPref(PREF_INDEXED_FOLDER) != path) indexOnlySession = true
             val needsPermission = !storagePermissionGranted()
             if (previous != null && previous != path) {
                 hits = emptyList()
@@ -563,12 +545,6 @@ class AppViewModel(
                     )
                 }
                 scheduleEnrich()
-                if (indexOnlySession) {
-                    repo.fs.getFolderPath()?.let { repo.fs.setPref(PREF_INDEXED_FOLDER, it) }
-                } else {
-                    scanAndPatchQuoteTags()
-                    maybeProcessReservedLengthTags()
-                }
             } catch (t: kotlinx.coroutines.CancellationException) {
                 // Refresh was superseded by a newer one — not an error, don't log it.
                 throw t
@@ -623,94 +599,6 @@ class AppViewModel(
             val s = _ui.value
             com.marsglorious.hashnote.OrderDebugLogger.snapshotEnrichDone(
                 s.visibleNotes, s.sortMode, s.pinned, app)
-        }
-    }
-
-    private fun scanAndPatchQuoteTags() {
-        if (quoteTagScanDone) return
-        quoteTagScanDone = true
-        viewModelScope.launch {
-            val patched = mutableListOf<Note>()
-            for (note in _ui.value.tree.notes) {
-                // Never rewrite a note that is currently open in the editor — the autosave
-                // is the single writer for open notes; a background write would race with it.
-                if (_ui.value.editingPath == note.path) continue
-                val changed = repo.rewriteIfChanged(note.path, note.parent, note.createdMillis) { body ->
-                    val existing = HASHTAG_REGEX.findAll(body).map { it.groupValues[1].lowercase() }.toHashSet()
-                    val needed = detectQuoteTags(body).filter { it.lowercase() !in existing }
-                    if (needed.isEmpty()) body
-                    else {
-                        val trimmed = body.trimEnd()
-                        val suffix = needed.joinToString(" ") { "#$it" }
-                        if (trimmed.substringAfterLast('\n').trimStart().startsWith("#")) "$trimmed $suffix "
-                        else "$trimmed\n\n$suffix "
-                    }
-                }
-                if (changed) patched.add(note)
-            }
-            if (patched.isEmpty()) return@launch
-            // Re-enrich each patched note so updated tags appear in the listing immediately.
-            // A full refreshTree() won't help because scheduleEnrich() skips notes that
-            // already have a non-empty preview from the initial enrich pass.
-            val enriched = HashMap<String, Note>()
-            for (note in patched) {
-                enriched[note.path] = repo.enrichOne(note) ?: continue
-            }
-            _ui.update { s ->
-                val newNotes = s.tree.notes.map { n -> enriched[n.path] ?: n }
-                val ordered = orderedVisible(newNotes, s, s.tree.folders)
-                com.marsglorious.hashnote.OrderDebugLogger.snapshotScanDone(ordered, s.sortMode, s.pinned, app)
-                s.copy(
-                    tree = s.tree.copy(notes = newNotes),
-                    visibleNotes = ordered,
-                )
-            }
-        }
-    }
-
-    /** Run the reserved-tag pass once per session, but only if the version stamp is stale. */
-    private fun maybeProcessReservedLengthTags() {
-        if (!startedUp || reservedTagScanDone) return
-        viewModelScope.launch {
-            val enabled = _ui.value.reservedLengthTagsEnabled
-            val stamp = repo.fs.getPref(PREF_RESERVED_TAGS_VERSION)
-            val target = if (enabled) RESERVED_TAGS_VERSION else "off"
-            if (stamp == target) { reservedTagScanDone = true; return@launch }
-            processReservedLengthTags(enabled)
-        }
-    }
-
-    /**
-     * Startup pass that brings every note's reserved shape tags in line with [enabled]: adds or
-     * corrects #sentence/#line/#paragraph + #short/#long, or strips them when off. Runs once per
-     * session, and only when the persisted version stamp is stale — that stamp is the "processed"
-     * flag, bumped by [RESERVED_TAGS_VERSION] when the classification changes. Notes that already
-     * carry the right tags aren't rewritten (LengthTags.apply is a no-op on them).
-     */
-    private fun processReservedLengthTags(enabled: Boolean) {
-        if (reservedTagScanDone) return
-        reservedTagScanDone = true
-        viewModelScope.launch(Dispatchers.IO) {
-            val patched = mutableListOf<Note>()
-            for (note in _ui.value.tree.notes) {
-                // Never rewrite a note currently open in the editor.
-                if (_ui.value.editingPath == note.path) continue
-                val changed = repo.rewriteIfChanged(note.path, note.parent, note.createdMillis) { body ->
-                    LengthTags.apply(body, enabled)
-                }
-                if (changed) patched.add(note)
-            }
-            repo.fs.setPref(PREF_RESERVED_TAGS_VERSION, if (enabled) RESERVED_TAGS_VERSION else "off")
-            if (patched.isEmpty()) return@launch
-            val enriched = HashMap<String, Note>()
-            for (note in patched) enriched[note.path] = repo.enrichOne(note) ?: continue
-            _ui.update { s ->
-                val newNotes = s.tree.notes.map { n -> enriched[n.path] ?: n }
-                s.copy(
-                    tree = s.tree.copy(notes = newNotes),
-                    visibleNotes = orderedVisible(newNotes, s, s.tree.folders),
-                )
-            }
         }
     }
 
@@ -929,17 +817,9 @@ class AppViewModel(
         true
     }
 
-    /** Automatic tags for a note the user edited, applied when leaving it. */
-    private fun autoTags(@Suppress("UNUSED_PARAMETER") s: Session, body: String): String {
-        val existingTags = HASHTAG_REGEX.findAll(body).map { it.groupValues[1].lowercase() }.toHashSet()
-        val missing = detectQuoteTags(body).filter { it.lowercase() !in existingTags }
-        val withQuoteTags = if (missing.isEmpty()) body else {
-            val trimmed = body.trimEnd()
-            val suffix = missing.joinToString(" ") { "#$it" }
-            if (trimmed.substringAfterLast('\n').trimStart().startsWith("#")) "$trimmed $suffix " else "$trimmed\n\n$suffix "
-        }
-        return LengthTags.apply(withQuoteTags, _ui.value.reservedLengthTagsEnabled)
-    }
+    /** Automatic tags for a note the user edited, applied when leaving it (tag line only). */
+    private fun autoTags(s: Session, body: String): String =
+        AutoTags.apply(s.openedBody, body, _ui.value.reservedLengthTagsEnabled, s.isNew)
 
     private fun failed(message: String): Boolean {
         _ui.update { it.copy(message = message) }
@@ -1612,7 +1492,7 @@ class AppViewModel(
         val now = System.currentTimeMillis()
 
         return agg.entries
-            .filter { it.key !in excludeTags && it.key !in LengthTags.RESERVED }
+            .filter { it.key !in excludeTags && it.key !in AutoTags.RESERVED }
             .map { (key, a) ->
                 val tagWords = key.split(WORD_SPLIT_REGEX).filter { it.length >= 3 }
                 val tagStemSet = (listOf(key) + tagWords).map { stem(it) }.toHashSet()
@@ -1777,11 +1657,6 @@ class AppViewModel(
         const val PREF_SHOW_LOCATION = "ui_show_file_location"
         const val PREF_HASHTAG_SCORE_DETAILS = "ui_hashtag_score_details"
         const val PREF_RESERVED_TAGS = "ui_reserved_length_tags"
-        // Bump when the classification changes so the startup pass re-tags every note.
-        const val PREF_RESERVED_TAGS_VERSION = "reserved_length_tags_version"
-        /** The notes folder that has been indexed at least once (see indexOnlySession). */
-        const val PREF_INDEXED_FOLDER = "indexed_notes_folder"
-        const val RESERVED_TAGS_VERSION = "1"
 
         /**
          * Lightweight suffix-stripping stemmer. Not a full Porter stemmer — just the most
@@ -1939,52 +1814,6 @@ class AppViewModel(
 
         internal fun synonymStemsOf(stemmedWord: String): Set<String> =
             SYNONYM_INDEX[stemmedWord] ?: emptySet()
-
-        // Build pattern from char values to avoid source-encoding issues.
-        private val QUOTE_AUTHOR_REGEX: Regex by lazy {
-            val lq = 0x201c.toChar()
-            val rq = 0x201d.toChar()
-            val en = 0x2013.toChar()
-            val em = 0x2014.toChar()
-            val lo = 0x00c0.toChar()
-            val hi = 0x024f.toChar()
-            val q  = 0x0022.toChar()
-            val bs = 0x005c.toChar()
-            val p  = StringBuilder()
-            p.append('[').append(q).append(lq).append(']')
-            p.append('(').append('[').append('^').append(q).append(lq).append(rq).append(']').append("{2,}?)")
-            p.append('[').append(q).append(rq).append(']')
-            p.append('[').append(' ').append(bs).append('t').append(']').append('*')
-            p.append(bs).append('n').append('?')
-            p.append('[').append(' ').append(bs).append('t').append(']').append('*')
-            p.append('[').append('-').append(en).append(em).append(']')
-            p.append('[').append(' ').append(bs).append('t').append(']').append('*')
-            val nameChars = "[A-Z][a-zA-Z" + lo + '-' + hi + "'.,"
-            val nw = nameChars + bs + "-]*"
-            p.append("($nw(?:[ " + bs + "t]+$nw){0,4})")
-            Regex(p.toString())
-        }
-
-        /**
-         * Scan [body] for quoted text attributed to an author (`”...” - Name`) and return
-         * the hashtags to suggest: one CamelCase author tag plus `#quote`.
-         * Returns an empty list when no attributions are found.
-         */
-        fun detectQuoteTags(body: String): List<String> {
-            val authors = QUOTE_AUTHOR_REGEX.findAll(body)
-                .mapNotNull { m ->
-                    val name = m.groupValues[2].trim()
-                    if (name.length < 2) null else name
-                }
-                .distinct()
-                .toList()
-            if (authors.isEmpty()) return emptyList()
-            val authorTags = authors.map { name ->
-                name.split(Regex("\\s+"))
-                    .joinToString("") { word -> word.filter { it.isLetter() || it.isDigit() } }
-            }.filter { it.isNotBlank() }
-            return (authorTags + "quote").distinct()
-        }
 
         fun factory(app: App) = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")

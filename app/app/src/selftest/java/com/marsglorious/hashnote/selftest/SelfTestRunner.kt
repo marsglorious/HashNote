@@ -207,6 +207,11 @@ class SelfTestRunner(
             check(s.fs.writes.get() == 1) { "${s.fs.writes.get()} writes for one burst of typing" }
             s.closeNote()
         }
+        case("Saving", "A restart never rewrites any note") {
+            s.put("R1.md", "Buy milk.", OLD); s.put("R2.md", "\"Stay hungry\" - Steve Jobs", OLD)
+            s.restart(); s.fs.resetCounts(); s.start(); s.restart(); s.start()
+            expect(0, s.fs.writes.get()); expect(OLD, s.f("R1.md").lastModified()); expect(OLD, s.f("R2.md").lastModified())
+        }
         case("Saving", "Open and close without edits never touches the file") {
             val f = s.put("C.md", "untouched", OLD); s.load()
             s.fs.resetCounts(); s.open("C.md"); s.closeNote()
@@ -349,8 +354,6 @@ class SelfTestRunner(
             s.restart()
             var firstList = 0.0
             val ms = msOf {
-                s.fs.setPref(AppViewModel.PREF_INDEXED_FOLDER, s.fs.getFolderPath())
-                s.fs.setPref(AppViewModel.PREF_RESERVED_TAGS_VERSION, AppViewModel.RESERVED_TAGS_VERSION)
                 val t0 = System.nanoTime()
                 main { s.vm.bootstrap(app) }
                 s.await("cached list", timeoutMs = 120_000) { it.tree.notes.size >= n }
@@ -570,8 +573,6 @@ class SelfTestRunner(
         }
         suspend fun load() { main { vm.refreshTree() }; await("load") { it.initialLoadComplete && !it.isRefreshing }; idle() }
         suspend fun start() {
-            fs.setPref(AppViewModel.PREF_INDEXED_FOLDER, fs.getFolderPath())
-            fs.setPref(AppViewModel.PREF_RESERVED_TAGS_VERSION, AppViewModel.RESERVED_TAGS_VERSION)
             main { vm.bootstrap(app) }
             await("start", 300_000) { it.folderKnown && it.initialLoadComplete && !it.isRefreshing }; idle()
         }

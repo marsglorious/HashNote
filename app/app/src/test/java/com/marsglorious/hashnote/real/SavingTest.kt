@@ -527,7 +527,7 @@ class SavingTest : RealStackTest() {
         advanceUntilIdle()
         assertTrue(vm.uiState.value.editingBody.text.endsWith("#good"))
         close(vm)
-        assertTrue(file("B.md").readText().startsWith("beta body that is longer than its preview\n\n#good"))  // STEP4: exact
+        assertEquals("beta body that is longer than its preview\n\n#good", file("B.md").readText())
     }
 
     @Test fun openingANoteWhileItsSaveIsLanding_showsTheSavedText() = test {
@@ -537,7 +537,7 @@ class SavingTest : RealStackTest() {
         setBody(vm, "one two")
         vm.closeEditor()
         vm.openNote(vm.note("A.md")); advanceUntilIdle()
-        assertTrue(vm.uiState.value.editingBody.text.startsWith("one two"))  // STEP4: exact
+        assertEquals("one two", vm.uiState.value.editingBody.text)
     }
 
     @Test fun defaultUntitledNote_opensWithEmptyTitle_andClosingDoesNotRenameIt() = test {

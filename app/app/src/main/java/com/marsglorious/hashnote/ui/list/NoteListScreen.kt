@@ -829,7 +829,7 @@ internal fun TagRow(
 ) {
     // Reserved shape tags (#sentence/#line/#paragraph/#short/#long) are auto-maintained and
     // hidden from the user-facing chip list.
-    val userTags = tags.filter { it.lowercase() !in com.marsglorious.hashnote.data.LengthTags.RESERVED }
+    val userTags = tags.filter { it.lowercase() !in com.marsglorious.hashnote.data.AutoTags.RESERVED }
     androidx.compose.foundation.layout.FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),

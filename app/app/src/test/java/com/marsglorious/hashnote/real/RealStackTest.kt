@@ -124,15 +124,8 @@ abstract class RealStackTest {
         vm.refreshTree(); advanceUntilIdle()
     }
 
-    /**
-     * Real app start: bootstrap() loads settings, shows the index cache, then walks the folder.
-     * Starts as a returning user: the folder was indexed before, and the one-time reserved-tag
-     * pass is marked done because it runs on Dispatchers.IO outside virtual time;
-     * ReservedTagsStartupTest covers that pass and the first launch on its own.
-     */
+    /** Real app start: bootstrap() loads settings, shows the index cache, then walks the folder. */
     protected suspend fun TestScope.startApp(vm: AppViewModel) {
-        fs.setPref(AppViewModel.PREF_INDEXED_FOLDER, root.absolutePath)
-        fs.setPref(AppViewModel.PREF_RESERVED_TAGS_VERSION, AppViewModel.RESERVED_TAGS_VERSION)
         vm.bootstrap(app); advanceUntilIdle()
     }
 

@@ -1,11 +1,11 @@
 package com.marsglorious.hashnote
 
+import com.marsglorious.hashnote.data.AutoTags
 import android.content.Context
 import androidx.core.net.toUri
 import androidx.test.core.app.ApplicationProvider
 import com.marsglorious.hashnote.data.FileStore
 import com.marsglorious.hashnote.data.FolderInfo
-import com.marsglorious.hashnote.data.LengthTags
 import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.NoteMeta
 import com.marsglorious.hashnote.data.NoteRating
@@ -353,7 +353,7 @@ class LogicChecksTest {
 
     /** Quote: straight quotes + hyphen detected */
     @Test fun quoteStraightQuotesHyphenDetected() {
-        val tags = AppViewModel.detectQuoteTags("\"Be the change you wish to see in the world\" - Mahatma Gandhi")
+        val tags = AutoTags.quoteTags("\"Be the change you wish to see in the world\" - Mahatma Gandhi")
         require("MahatmaGandhi" in tags) { "missing author tag, got: $tags" }
         require("quote" in tags) { "missing #quote, got: $tags" }
     }
@@ -362,7 +362,7 @@ class LogicChecksTest {
     @Test fun quoteCurlyQuotesHyphenDetected() {
         val lq = 0x201c.toChar(); val rq = 0x201d.toChar()
         val body = "${lq}Be the change you wish to see in the world${rq} - Mahatma Gandhi"
-        val tags = AppViewModel.detectQuoteTags(body)
+        val tags = AutoTags.quoteTags(body)
         require("MahatmaGandhi" in tags) { "missing author tag, got: $tags" }
         require("quote" in tags) { "missing #quote, got: $tags" }
     }
@@ -371,51 +371,51 @@ class LogicChecksTest {
     @Test fun quoteEmDashSeparatorDetected() {
         val em = 0x2014.toChar()
         val body = "\"Be the change you wish to see in the world\" ${em} Noam Chomsky"
-        val tags = AppViewModel.detectQuoteTags(body)
+        val tags = AutoTags.quoteTags(body)
         require("NoamChomsky" in tags) { "missing author tag, got: $tags" }
     }
 
     /** Quote: newline between closing quote and dash */
     @Test fun quoteNewlineBetweenClosingQuoteAndDash() {
         val body = "\"Be the change you wish to see in the world\"\n- Mahatma Gandhi"
-        val tags = AppViewModel.detectQuoteTags(body)
+        val tags = AutoTags.quoteTags(body)
         require("MahatmaGandhi" in tags) { "missing author tag, got: $tags" }
     }
 
     /** Quote: short quote detected (our dog - Einstein) */
     @Test fun quoteShortQuoteDetectedOurDogEinstein() {
-        val tags = AppViewModel.detectQuoteTags("\"our dog\" - Albert Einstein")
+        val tags = AutoTags.quoteTags("\"our dog\" - Albert Einstein")
         require("AlbertEinstein" in tags) { "missing author tag, got: $tags" }
         require("quote" in tags) { "missing #quote, got: $tags" }
     }
 
     /** Quote: single-char quote not detected */
     @Test fun quoteSingleCharQuoteNotDetected() {
-        val tags = AppViewModel.detectQuoteTags("\"x\" - Someone")
+        val tags = AutoTags.quoteTags("\"x\" - Someone")
         require(tags.isEmpty()) { "1-char quote should produce no tags, got: $tags" }
     }
 
     /** Quote: lowercase-only attribution not detected */
     @Test fun quoteLowercaseOnlyAttributionNotDetected() {
-        val tags = AppViewModel.detectQuoteTags("\"Be the change you wish to see in the world\" - mahatma gandhi")
+        val tags = AutoTags.quoteTags("\"Be the change you wish to see in the world\" - mahatma gandhi")
         require(tags.isEmpty()) { "lowercase author should produce no tags, got: $tags" }
     }
 
     /** Quote: no attribution produces no tags */
     @Test fun quoteNoAttributionProducesNoTags() {
-        val tags = AppViewModel.detectQuoteTags("Just a regular note with no quotes.")
+        val tags = AutoTags.quoteTags("Just a regular note with no quotes.")
         require(tags.isEmpty()) { "no attribution should produce no tags, got: $tags" }
     }
 
     /** Quote: single-name author */
     @Test fun quoteSingleNameAuthor() {
-        val tags = AppViewModel.detectQuoteTags("\"Do not go gentle into that good night\" - Dylan")
+        val tags = AutoTags.quoteTags("\"Do not go gentle into that good night\" - Dylan")
         require("Dylan" in tags) { "missing single-word author tag, got: $tags" }
     }
 
     /** Quote: author tag is CamelCase joined words */
     @Test fun quoteAuthorTagIsCamelCaseJoinedWords() {
-        val tags = AppViewModel.detectQuoteTags("\"Knowledge is power and you need power\" - Francis Bacon")
+        val tags = AutoTags.quoteTags("\"Knowledge is power and you need power\" - Francis Bacon")
         require("FrancisBacon" in tags) { "expected 'FrancisBacon', got: $tags" }
     }
 

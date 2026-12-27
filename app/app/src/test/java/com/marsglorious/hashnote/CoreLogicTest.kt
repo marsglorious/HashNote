@@ -1,6 +1,6 @@
 package com.marsglorious.hashnote
 
-import com.marsglorious.hashnote.data.LengthTags
+import com.marsglorious.hashnote.data.AutoTags
 import com.marsglorious.hashnote.data.NoteMeta
 import com.marsglorious.hashnote.data.extractMeta
 import com.marsglorious.hashnote.data.NoteSearch
@@ -134,75 +134,65 @@ class CoreLogicTest {
         assertFalse("dragging right must not check hasNext", nextChecked)
     }
 
-    // ── LengthTags ───────────────────────────────────────────────────────────
+    // ── AutoTags: shape and quote tags, tag line only ─────────────────────────
 
     @Test
-    fun lengthTags_singleShortSentence_isSentenceShort() {
-        assertEquals("sentence" to "short", LengthTags.classify("Buy milk."))
+    fun shape_classify() {
+        assertEquals("sentence" to "short", AutoTags.classify("Buy milk."))
+        assertEquals("line" to "short", AutoTags.classify("Buy milk. Get eggs. Call mum."))
+        assertEquals("paragraph" to "short", AutoTags.classify("First line here.\nSecond line here."))
+        assertEquals("long", AutoTags.classify((1..250).joinToString(" ") { "w$it" } + ".")?.second)
+        assertNull(AutoTags.classify(""))
+        assertNull(AutoTags.classify("#paragraph #short"))
+        assertNull(AutoTags.classify("---\ntitle: X\n---\n"))
+    }
+
+    private fun edit(opened: String, edited: String, on: Boolean = true, new: Boolean = false) =
+        AutoTags.apply(opened, edited, shapeTags = on, isNew = new)
+
+    @Test
+    fun newNote_getsShapeTagsAtTheBottom() {
+        assertEquals("Buy milk.\n\n#sentence #short", edit("", "Buy milk.", new = true))
     }
 
     @Test
-    fun lengthTags_oneLineMultipleSentences_isLine() {
-        assertEquals("line" to "short", LengthTags.classify("Buy milk. Get eggs. Call mum."))
+    fun existingShapeTags_areCorrected_andUserTagsKept() {
+        assertEquals("Buy milk.\n\n#garden #sentence #short", edit("Buy milk\n\n#paragraph #long #garden", "Buy milk.\n\n#paragraph #long #garden"))
+        val once = edit("Buy milk\n\n#sentence #short", "Buy milk.\n\n#sentence #short")
+        assertEquals("idempotent", once, edit(once, once))
     }
 
     @Test
-    fun lengthTags_multiLine_isParagraph() {
-        val body = "First line here.\nSecond line here.\nThird line here."
-        assertEquals("paragraph" to "short", LengthTags.classify(body))
+    fun existingNoteWithoutShapeTags_isLeftAlone() {
+        assertEquals("Buy milk.", edit("Buy milk", "Buy milk."))
     }
 
     @Test
-    fun lengthTags_userExample_threeLineParagraphFortyWords_isParagraphShort() {
-        val body = (1..40).joinToString(" ") { "word$it" } + "."
-        val threeLines = body.replaceFirst("word14", "word14\n").replaceFirst("word28", "word28\n")
-        assertEquals("paragraph" to "short", LengthTags.classify(threeLines))
+    fun shapeTagsTheUserDeleted_stayDeleted() {
+        assertEquals("Buy milk.\n\n#garden", edit("Buy milk.\n\n#sentence #short #garden", "Buy milk.\n\n#garden"))
+        assertEquals("Buy milk.", edit("Buy milk.\n\n#sentence #short", "Buy milk."))
     }
 
     @Test
-    fun lengthTags_over200Words_isLong() {
-        val body = (1..250).joinToString(" ") { "w$it" } + "."
-        assertEquals("long", LengthTags.classify(body)?.second)
+    fun shapeTagsOff_removesThemFromTheTagLineOnly() {
+        assertEquals("Buy milk.\n\n#garden", edit("x", "Buy milk.\n\n#sentence #short #garden", on = false))
+        assertEquals("Buy milk.", edit("x", "Buy milk.\n\n#sentence #short", on = false))
+        assertEquals("a #short story", edit("x", "a #short story", on = false))
     }
 
     @Test
-    fun lengthTags_emptyOrTagOnly_isNull() {
-        assertNull(LengthTags.classify(""))
-        assertNull(LengthTags.classify("#paragraph #short"))
-        assertNull(LengthTags.classify("---\ntitle: X\n---\n"))
+    fun nothingButTheTagLineChanges() {
+        val body = "Line with two trailing spaces  \n\n\n\n```\ncode\n\n\n#short\n```\nend.\n\n#sentence #short"
+        val out = edit(body, body.replace("end.", "the end."))
+        assertTrue(out, out.startsWith("Line with two trailing spaces  \n\n\n\n```\ncode\n\n\n#short\n```\nthe end.\n\n"))
+        assertTrue(out, out.endsWith("#paragraph #short"))
     }
 
     @Test
-    fun lengthTags_apply_addsCorrectPairAtBottom() {
-        val out = LengthTags.apply("Buy milk.", enabled = true)
-        assertEquals("Buy milk.\n\n#sentence #short", out)
-    }
-
-    @Test
-    fun lengthTags_apply_isIdempotent() {
-        val once = LengthTags.apply("Buy milk.", enabled = true)
-        val twice = LengthTags.apply(once, enabled = true)
-        assertEquals(once, twice)
-    }
-
-    @Test
-    fun lengthTags_apply_correctsWrongTags() {
-        val stale = "Buy milk.\n\n#paragraph #long"
-        assertEquals("Buy milk.\n\n#sentence #short", LengthTags.apply(stale, enabled = true))
-    }
-
-    @Test
-    fun lengthTags_apply_disabledStripsAll() {
-        val out = LengthTags.apply("Buy milk.\n\n#sentence #short", enabled = false)
-        assertEquals("Buy milk.", out)
-    }
-
-    @Test
-    fun lengthTags_apply_preservesNonReservedTags() {
-        val body = "Note body\n\n#kotlin #good"
-        val out = LengthTags.apply(body, enabled = true)
-        assertTrue("keeps user tag", out.contains("#kotlin"))
-        assertTrue("keeps rating tag", out.contains("#good"))
-        assertTrue("adds shape tag", out.contains("#sentence") || out.contains("#line") || out.contains("#paragraph"))
+    fun quoteTags_onlyForAnAttributionTypedInThisEdit() {
+        val q = "\"Stay hungry, stay foolish\" - Steve Jobs"
+        assertEquals("$q\n\n#SteveJobs #quote", edit("x", q))
+        assertEquals("removed quote tags stay removed", "$q\nmore", edit(q, "$q\nmore"))
+        assertEquals("already tagged", "$q\n\n#quote #SteveJobs", edit("x", "$q\n\n#quote #SteveJobs"))
     }
 }

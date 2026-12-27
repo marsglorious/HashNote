@@ -1,5 +1,6 @@
 package com.marsglorious.hashnote
 
+import com.marsglorious.hashnote.data.AutoTags
 import androidx.compose.ui.text.input.TextFieldValue
 import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.sanitizeFileName
@@ -221,7 +222,7 @@ class AuditRegressionTest {
     @Test
     fun detectQuoteTags_authorAndQuoteTagAdded() {
         val body = "“Be yourself.” – Oscar Wilde"
-        val tags = AppViewModel.detectQuoteTags(body)
+        val tags = AutoTags.quoteTags(body)
         assertTrue("quote tag added", tags.contains("quote"))
         assertTrue("author tag added", tags.contains("OscarWilde"))
     }
@@ -229,7 +230,7 @@ class AuditRegressionTest {
     @Test
     fun detectQuoteTags_noQuote_emptyList() {
         val body = "Just some plain text without any attribution."
-        val tags = AppViewModel.detectQuoteTags(body)
+        val tags = AutoTags.quoteTags(body)
         assertTrue(tags.isEmpty())
     }
 }
