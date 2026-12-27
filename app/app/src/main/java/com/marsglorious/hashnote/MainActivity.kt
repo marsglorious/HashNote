@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.marsglorious.hashnote.ui.CrashBanner
+import com.marsglorious.hashnote.ui.MessageBanner
 import com.marsglorious.hashnote.ui.editor.EditorScreen
 import com.marsglorious.hashnote.ui.list.FolderPickerDialog
 import com.marsglorious.hashnote.ui.list.NoteListScreen
@@ -61,6 +62,12 @@ class MainActivity : ComponentActivity() {
         viewModel.checkForUpdate()
     }
 
+    /** Going to the background: save the open note now (the same save routine as autosave). */
+    override fun onStop() {
+        viewModel.saveNow()
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -88,6 +95,7 @@ class MainActivity : ComponentActivity() {
                             crashReport = null
                         })
                     }
+                    ui.message?.let { MessageBanner(it, onDismiss = { viewModel.dismissMessage() }) }
                     AnimatedContent(
                         targetState = ui.screen,
                         transitionSpec = {

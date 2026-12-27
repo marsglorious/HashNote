@@ -16,6 +16,7 @@ import com.marsglorious.hashnote.data.NoteRepository
 import com.marsglorious.hashnote.data.SearchHit
 import com.marsglorious.hashnote.data.TreeSnapshot
 import com.marsglorious.hashnote.data.extractMeta
+import com.marsglorious.hashnote.data.titleFromFileName
 import com.marsglorious.hashnote.data.stableDisplayDesc
 import com.marsglorious.hashnote.data.FormatKind
 import com.marsglorious.hashnote.data.LengthTags
@@ -24,6 +25,9 @@ import com.marsglorious.hashnote.data.applyRatingToBody
 import com.marsglorious.hashnote.update.UpdateUrls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -209,7 +213,6 @@ data class UiState(
     val canRedo: Boolean = false,
     val isSaving: Boolean = false,
     val isRefreshing: Boolean = false,
-    val lastSavedAt: Long = 0L,
     val noteMenuFor: String? = null,
     val folderMenuFor: String? = null,
     val folderPickerFor: FolderPickerTask? = null,
@@ -240,6 +243,8 @@ data class UiState(
     val wikiLinkBackStack: List<String> = emptyList(),
     /** When true, auto-maintain reserved shape tags (#sentence/#line/#paragraph + #short/#long). */
     val reservedLengthTagsEnabled: Boolean = true,
+    /** A short message for the user (a failed save, a folder that already exists). Not a crash. */
+    val message: String? = null,
 )
 
 sealed class FolderPickerTask {
@@ -265,7 +270,6 @@ class AppViewModel(
 
     private val history = EditorHistory()
 
-    private var saveJob: Job? = null
     private var refreshJob: Job? = null
     private var enrichJob: Job? = null
     private var searchJob: Job? = null
@@ -283,18 +287,8 @@ class AppViewModel(
     private val pendingRemovalAt = java.util.Collections.synchronizedMap(HashMap<String, Long>())
     /** Just-created paths the directory walk may not list yet. */
     private val optimisticPaths = java.util.Collections.synchronizedSet(HashSet<String>())
-    /** True while a swipe has shown a preview and the real body is still loading. */
-    private var readerBodyPending = false
 
-    // Path of the note just created via newNote(), tracked until its editor closes so we
-    // can decide whether returning to the list should scroll to the top (see closeEditor).
-    private var pendingNewNotePath: String? = null
 
-    // The body and (displayed) title the current note was opened with. closeEditor compares
-    // against these so opening a note and closing it WITHOUT edits never rewrites the file —
-    // which would otherwise bump its modified date and reorder the list.
-    private var openedNoteBody: String = ""
-    private var openedNoteTitle: String = ""
 
     init {
         // Any change to the notes while a query is active re-runs the search, so results never
@@ -737,6 +731,22 @@ class AppViewModel(
         pendingRemovalAt.remove(path)
     }
 
+    /** Change the notes/folders and recompute what the list shows. */
+    private fun setTree(change: (TreeSnapshot) -> TreeSnapshot) {
+        _ui.update { s -> val t = change(s.tree); s.copy(tree = t, visibleNotes = orderedVisible(t.notes, s, t.folders)) }
+    }
+
+    /** A note moved or was renamed: its pin goes with it. */
+    private fun pathMoved(from: String, to: String) {
+        suppressPath(from)
+        optimisticPaths.add(to)
+        if (from in _ui.value.pinned) {
+            _ui.update { it.copy(pinned = it.pinned - from + to) }
+            val snapshot = _ui.value.pinned.joinToString("\n")
+            viewModelScope.launch { repo.fs.setPref(PREF_PINNED, snapshot) }
+        }
+    }
+
     private fun mergeSnapshot(existing: TreeSnapshot, fresh: TreeSnapshot): TreeSnapshot =
         reconcileTree(existing, fresh, pendingRemovals, pendingRemovalAt, optimisticPaths)
 
@@ -860,29 +870,156 @@ class AppViewModel(
         }
     }
 
-    fun newNote(parentFolder: String? = null) {
-        viewModelScope.launch {
-            val created = repo.create(parentFolder = parentFolder)
-            if (created == null) {
-                CrashReporter.report(app, "newNote.create",
-                    IllegalStateException("repo.create returned null — likely no storage permission " +
-                        "or createFile failed (folder=${repo.fs.getFolderPath()})"))
-                return@launch
-            }
-            val (path, parent) = created
-            // Remember which note we just created. When its editor closes we decide whether
-            // the list should scroll to the top — only if the note actually lands at the top
-            // (see closeEditor). Otherwise the list stays wherever the user had scrolled.
-            pendingNewNotePath = path
-            optimisticPaths.add(path)
-            _ui.update { it.copy(folderMenuFor = null) }
-            openNoteRaw(path, parent, "", fileNameFor(path))
-            refreshTree()
+    // ── the editor session and its one save routine (docs/PLAN.md §2) ────────────
+
+    /** The note open in the editor. */
+    private class Session(
+        var path: String,
+        var parent: String,
+        /** The body when the note was opened. Automatic tags only run when the body moved away from it. */
+        var openedBody: String,
+        /** The body as it is on disk now (last read or written). Saves compare against this. */
+        var diskBody: String,
+        /** The title the file name stands for ("" for a default "Untitled" name). */
+        var diskTitle: String,
+        /** Made with + in this session: deleted again if left empty. */
+        val isNew: Boolean,
+        /** A reader swipe shows the preview while the real body loads: no edits, no saves. */
+        var loading: Boolean = false,
+        /** A rating chosen while [loading]; applied once the body is there. */
+        var pendingRating: NoteRating? = null,
+        var hasPendingRating: Boolean = false,
+    )
+
+    private var session: Session? = null
+    private var autosave: Job? = null
+    private var lastSave: Job? = null
+    private val saveLock = Mutex()
+
+    /**
+     * The one save routine, used by autosave, close, reader swipe, wiki links and backgrounding.
+     * Writes only when the body differs from what is on disk; renames when the title differs from
+     * the file name. Returns false (and shows a message) when a write or rename failed.
+     */
+    private suspend fun persist(s: Session, title: String, body: String, leaving: Boolean): Boolean = saveLock.withLock {
+        if (s.loading) return@withLock true
+        val text = if (leaving && body != s.openedBody) autoTags(s, body) else body
+        if (leaving && s.isNew && text.isBlank() && title.isBlank()) {
+            repo.deletePermanently(s.path)
+            setTree { it.copy(notes = it.notes.filter { n -> n.path != s.path }) }
+            return@withLock true
+        }
+        val oldPath = s.path
+        if (text != s.diskBody) {
+            _ui.update { it.copy(isSaving = true) }
+            val created = _ui.value.tree.notes.firstOrNull { it.path == s.path }?.createdMillis ?: 0L
+            val ok = repo.write(s.path, s.parent, text, created)
+            _ui.update { it.copy(isSaving = false) }
+            if (!ok) return@withLock failed("Couldn't save “${titleFromFileName(File(s.path).name)}”. Your text is still here.")
+            s.diskBody = text
+        }
+        if (title.isNotBlank() && title != s.diskTitle) {
+            val newPath = repo.rename(s.path, title)
+                ?: return@withLock failed("Couldn't rename the note to “$title”.")
+            s.path = newPath
+            s.diskTitle = title
+            if (_ui.value.editingPath == oldPath) _ui.update { it.copy(editingPath = newPath) }
+        }
+        if (s.path != oldPath || s.diskBody != s.openedBody || s.isNew) noteSaved(oldPath, s, leaving)
+        true
+    }
+
+    /** Automatic tags for a note the user edited, applied when leaving it. */
+    private fun autoTags(@Suppress("UNUSED_PARAMETER") s: Session, body: String): String {
+        val existingTags = HASHTAG_REGEX.findAll(body).map { it.groupValues[1].lowercase() }.toHashSet()
+        val missing = detectQuoteTags(body).filter { it.lowercase() !in existingTags }
+        val withQuoteTags = if (missing.isEmpty()) body else {
+            val trimmed = body.trimEnd()
+            val suffix = missing.joinToString(" ") { "#$it" }
+            if (trimmed.substringAfterLast('\n').trimStart().startsWith("#")) "$trimmed $suffix " else "$trimmed\n\n$suffix "
+        }
+        return LengthTags.apply(withQuoteTags, _ui.value.reservedLengthTagsEnabled)
+    }
+
+    private fun failed(message: String): Boolean {
+        _ui.update { it.copy(message = message) }
+        return false
+    }
+
+    /** Put the just-saved note into the list (new path, preview, tags, time) and move its pin. */
+    private fun noteSaved(oldPath: String, s: Session, leaving: Boolean) {
+        val file = File(s.path)
+        val meta = extractMeta(s.path, s.parent, file.name, s.diskBody, file.lastModified())
+        setTree { tree ->
+            val old = tree.notes.firstOrNull { it.path == oldPath || it.path == s.path }
+            val saved = Note(
+                path = s.path, parent = s.parent, title = titleFromFileName(file.name),
+                preview = meta.preview, modifiedMillis = file.lastModified(),
+                createdMillis = old?.createdMillis?.takeIf { it > 0 } ?: meta.createdMillis.takeIf { it > 0 } ?: file.lastModified(),
+                tags = meta.tags, label = meta.label,
+            )
+            tree.copy(notes = tree.notes.filter { it.path != oldPath && it.path != s.path } + saved)
+        }
+        if (oldPath != s.path) pathMoved(oldPath, s.path)
+        if (leaving && s.isNew) _ui.update { st ->
+            st.copy(scrollListToTop = st.scrollListToTop ||
+                isNoteAtTopOfList(s.path, st.tree.notes, st.tree.folders, st.sortMode, st.pinned))
         }
     }
 
-    private fun fileNameFor(path: String): String =
-        File(path).name
+    /** Snapshot the open note and save it in the background (never cancelled mid-write). */
+    private fun saveCurrent(leaving: Boolean): Job? {
+        val s = session ?: return null
+        val st = _ui.value
+        val title = st.editingTitle.text
+        val body = st.editingBody.text
+        if (leaving) { session = null; autosave?.cancel() }
+        val previous = lastSave
+        return viewModelScope.launch(NonCancellable) {
+            previous?.join()
+            val ok = persist(s, title, body, leaving)
+            if (!ok && leaving && session == null) reopen(s, title, body)
+        }.also { lastSave = it }
+    }
+
+    /** A save failed while leaving: bring the note back with the unsaved text. */
+    private fun reopen(s: Session, title: String, body: String) {
+        session = s
+        history.reset(EditorSnapshot(TextFieldValue(title), TextFieldValue(body)))
+        _ui.update {
+            it.copy(screen = Screen.EDITOR, editorMode = EditorMode.EDIT, editingPath = s.path, editingParent = s.parent,
+                editingTitle = TextFieldValue(title, TextRange(title.length)), editingBody = TextFieldValue(body),
+                canUndo = false, canRedo = false)
+        }
+    }
+
+    private fun scheduleSave() {
+        autosave?.cancel()
+        autosave = viewModelScope.launch { delay(500); saveCurrent(leaving = false) }
+    }
+
+    /** Save now (also called when the app goes to the background). */
+    fun saveNow() {
+        autosave?.cancel()
+        saveCurrent(leaving = false)
+    }
+
+    fun dismissMessage() { _ui.update { it.copy(message = null) } }
+
+    fun newNote(parentFolder: String? = null) {
+        viewModelScope.launch {
+            val (path, parent) = repo.create(parentFolder = parentFolder) ?: run {
+                failed("Couldn't create a note here."); return@launch
+            }
+            leaveCurrent()
+            _ui.update { it.copy(folderMenuFor = null) }
+            startSession(Session(path, parent, "", "", "", isNew = true), "", "")
+            setTree { it.copy(notes = it.notes + Note(path, parent, titleFromFileName(File(path).name), "",
+                File(path).lastModified(), File(path).lastModified(), emptyList(), null)) }
+        }
+    }
+
+    private fun fileNameFor(path: String): String = File(path).name
 
     /** The UI has scrolled the list to the top in response to [scrollListToTop]; clear it. */
     fun consumeScrollToTop() { _ui.update { it.copy(scrollListToTop = false) } }
@@ -895,83 +1032,54 @@ class AppViewModel(
     internal fun isNoteAtTopOfList(
         notePath: String,
         notes: List<Note>,
-        folders: List<com.marsglorious.hashnote.data.FolderInfo>,
+        folders: List<FolderInfo>,
         sortMode: SortMode,
         pinned: Set<String>,
     ): Boolean {
         val knownFolderPaths = folders.map { it.path }.toSet()
         val note = notes.firstOrNull { it.path == notePath } ?: return false
-        // Nested note → the folder above it occupies the top, so it isn't at the top.
         if (note.parent in knownFolderPaths) return false
-        val topLevelNotes = notes.filter { it.parent !in knownFolderPaths }
-        val first = topLevelNotes.sortedWith(noteComparator(sortMode, pinned)).firstOrNull()
+        val first = notes.filter { it.parent !in knownFolderPaths }.sortedWith(noteComparator(sortMode, pinned)).firstOrNull()
         return first?.path == notePath
     }
 
+    /** Leave the open note (saving it) without changing screens. */
+    private fun leaveCurrent() { saveCurrent(leaving = true) }
+
     fun openNote(note: Note) {
-        // Stale database entry from before the file-access migration — these paths are
-        // dead and cannot be read or written. Trigger a refresh so the list rebuilds
-        // from the real file system and the entry disappears.
-        if (note.path.startsWith("content://")) { refreshTree(); return }
-        // Already opening this one — ignore re-taps.
         if (_ui.value.editingPath == note.path && _ui.value.screen == Screen.EDITOR) return
-        // Read first, switch second. The previous "flip to editor instantly" approach caused
-        // a visible flash when the read returned null (stale URI / transient SAF error):
-        // editor would open then immediately bounce back to the list, and the next tap on
-        // the now-stale cache row repeated the cycle.
+        leaveCurrent()
+        val pending = lastSave
         viewModelScope.launch {
-            // Single retry — Samsung / cloud SAF providers transiently return null on read
-            // even for files that exist. A second attempt usually succeeds.
-            var body = repo.read(note.path)
+            pending?.join()   // never read a note while its own save is still landing
+            val body = repo.read(note.path)
             if (body == null) {
-                delay(80.milliseconds)
-                body = repo.read(note.path)
-            }
-            if (body == null) {
-                android.util.Log.w("HashNote.AppViewModel", "openNote: read returned null")
-                // Stale URI? Refresh and *wait* — earlier behavior fire-and-forgot the
-                // refresh, so rapid taps cancelled it before it could land, leaving the
-                // user unable to open the note "no matter how many times" they tapped.
-                refreshTreeAwait()
-                // Try to relocate the same logical note. Title-based lookup is brittle
-                // since titles now follow file names (and rename changes the title), so
-                // start with URI equality (still works when the URI is just transiently
-                // unreadable) and fall back to parent+name proximity.
-                val current = _ui.value.tree.notes
-                val refreshed = current.firstOrNull { it.path == note.path }
-                    ?: current.firstOrNull { it.parent == note.parent && it.title == note.title }
-                    ?: current.firstOrNull { it.title == note.title }
-                if (refreshed != null) {
-                    // One more read attempt against the (possibly fresh) URI.
-                    val recoveredBody = repo.read(refreshed.path)
-                    if (recoveredBody != null) {
-                        openNoteRaw(refreshed.path, refreshed.parent, recoveredBody, fileNameFor(refreshed.path))
-                        return@launch
-                    }
-                    // Read still failing — but the file *exists* (walk found it) and the
-                    // user is tapping it. Open the editor anyway with an empty body so
-                    // they can at least navigate in. Surface the read failure so they
-                    // know not to overwrite content blindly.
-                    CrashReporter.report(app, "openNote.unreadable",
-                        IllegalStateException("file exists but read kept failing"))
-                    openNoteRaw(refreshed.path, refreshed.parent, "", fileNameFor(refreshed.path))
-                    return@launch
-                }
-                // The walk dropped the row (stale cache, or the file vanished between tap
-                // and read). Still open an empty editor on the path the user tapped. Closing
-                // it without edits does not write, so a missing file is not recreated, and
-                // the screen does not bounce back to the list.
-                openNoteRaw(note.path, note.parent, "", fileNameFor(note.path))
+                failed("Couldn't open “${note.title}”. It may have been moved or deleted.")
+                refreshTree()
                 return@launch
             }
-            openNoteRaw(note.path, note.parent, body, fileNameFor(note.path))
+            val title = readerTitle(note.path)
+            startSession(Session(note.path, note.parent, body, body, title, isNew = false), title, body)
         }
     }
 
-    /**
-     * Open the note whose title matches a [[wiki link]] target. Falls back to substring
-     * match so "[[groceries]]" finds "Groceries 2026". No-op when nothing matches.
-     */
+    private fun startSession(s: Session, title: String, body: String, mode: EditorMode = EditorMode.EDIT) {
+        session = s
+        val titleTfv = TextFieldValue(title, TextRange(title.length))
+        val bodyTfv = TextFieldValue(body, TextRange(0))
+        history.reset(EditorSnapshot(titleTfv, bodyTfv))
+        _ui.update {
+            it.copy(
+                screen = Screen.EDITOR, editorMode = mode,
+                editingPath = s.path, editingParent = s.parent,
+                editingTitle = titleTfv, editingBody = bodyTfv,
+                canUndo = false, canRedo = false,
+                readerContext = if (mode == EditorMode.EDIT) null else it.readerContext,
+            )
+        }
+    }
+
+    /** Open the note whose title matches a [[wiki link]] (exact, else contains). No-op when none does. */
     fun openWikiLink(target: String) {
         val t = target.trim()
         if (t.isEmpty()) return
@@ -979,85 +1087,22 @@ class AppViewModel(
         val hit = notes.firstOrNull { it.title.equals(t, ignoreCase = true) }
             ?: notes.firstOrNull { it.title.contains(t, ignoreCase = true) }
             ?: return
-        val currentPath = _ui.value.editingPath
-        // Push before closeEditor wipes editingPath from state.
-        if (currentPath != null) {
-            _ui.update { it.copy(wikiLinkBackStack = it.wikiLinkBackStack + currentPath) }
-        }
-        if (_ui.value.screen == Screen.EDITOR) closeEditor(navigate = false)
+        _ui.value.editingPath?.let { cur -> _ui.update { it.copy(wikiLinkBackStack = it.wikiLinkBackStack + cur) } }
         openNote(hit)
     }
 
     fun navigateBack() {
         val stack = _ui.value.wikiLinkBackStack
-        if (stack.isEmpty()) { closeEditor(); return }
-        val prevPath = stack.last()
-        val note = _ui.value.tree.notes.firstOrNull { it.path == prevPath }
+        val prev = stack.lastOrNull()?.let { p -> _ui.value.tree.notes.firstOrNull { it.path == p } }
         _ui.update { it.copy(wikiLinkBackStack = stack.dropLast(1)) }
-        if (note == null) { closeEditor(); return }
-        if (_ui.value.screen == Screen.EDITOR) closeEditor(navigate = false)
-        openNote(note)
-    }
-
-    /** Refresh the tree and suspend until it actually completes (or fails). */
-    private suspend fun refreshTreeAwait() {
-        refreshJob?.cancel()
-        val job = viewModelScope.launch {
-            _ui.update { it.copy(isRefreshing = true) }
-            try {
-                val snap = repo.refreshTree()
-                _ui.update { s ->
-                    val merged = mergeSnapshot(s.tree, snap)
-                    s.copy(
-                        tree = merged,
-                        visibleNotes = orderedVisible(merged.notes, s, merged.folders),
-                        isRefreshing = false,
-                    )
-                }
-            } catch (t: kotlinx.coroutines.CancellationException) {
-                throw t
-            } catch (t: Throwable) {
-                CrashReporter.report(app, "refreshTreeAwait", t)
-                _ui.update { it.copy(isRefreshing = false) }
-            }
-        }
-        refreshJob = job
-        job.join()
+        if (prev == null) closeEditor() else openNote(prev)
     }
 
     /** True for the auto-generated default names ("Untitled", "Untitled 2", …). */
-    private fun isDefaultUntitled(title: String): Boolean =
-        UNTITLED_REGEX.matches(title)
-
-    internal fun openNoteRaw(path: String, parent: String, raw: String, fileName: String = "") {
-        // Title is the on-disk file name (minus .md). Body is whatever's in the file —
-        // no `# Heading` stripping anymore, so the body field always shows exactly what
-        // the user typed. Saving the title field renames the file.
-        // A note that still carries its default "Untitled" / "Untitled N" name opens with an
-        // empty title field (the editor shows a faint "Title" hint) so the user can type
-        // straight away instead of backspacing the placeholder out. The listing still shows
-        // "Untitled" for these files. On close, an empty title leaves the file name as-is.
-        val fileTitle = com.marsglorious.hashnote.data.titleFromFileName(fileName)
-        val titleLine = if (isDefaultUntitled(fileTitle)) "" else fileTitle
-        val titleTfv = TextFieldValue(titleLine, TextRange(titleLine.length))
-        val bodyTfv = TextFieldValue(raw, TextRange(0))
-        openedNoteBody = raw
-        openedNoteTitle = titleLine
-        history.reset(EditorSnapshot(titleTfv, bodyTfv))
-        _ui.update {
-            it.copy(
-                screen = Screen.EDITOR,
-                editorMode = EditorMode.EDIT,
-                editingPath = path, editingParent = parent,
-                editingTitle = titleTfv, editingBody = bodyTfv,
-                canUndo = false, canRedo = false,
-                readerContext = null,
-            )
-        }
-    }
+    private fun isDefaultUntitled(title: String): Boolean = UNTITLED_REGEX.matches(title)
 
     fun toggleEditorMode() {
-        if (readerBodyPending) return
+        if (!editable) return
         _ui.update { it.copy(editorMode = if (it.editorMode == EditorMode.EDIT) EditorMode.RENDER else EditorMode.EDIT) }
         // Entering reader mode starts a swipe session — freeze the pool from the current tree.
         if (_ui.value.editorMode == EditorMode.RENDER) rebuildReaderPool()
@@ -1137,311 +1182,95 @@ class AppViewModel(
 
     /**
      * Navigate the reader to an EXACT note. The swipe UI captures the adjacent note at drag
-     * time and commits to it here, rather than re-deriving pool[idx+delta] at commit — which
-     * could pick a different note (or none) if the background enrich pass re-sorted the pool
-     * during the ~220ms slide, making the note flip to something else just after it settled.
+     * time and commits to it here, rather than re-deriving pool[idx+delta] at commit.
+     * The note being left is saved by the one save routine. Without a prefetched body the
+     * preview is shown while the real body loads; nothing can be edited or saved until then.
      */
     fun navigateReaderTo(target: Note) {
-        val s = _ui.value
-        val currentPath = s.editingPath ?: return
-        if (target.path == currentPath) return
-
-        // Drop any autosave aimed at the note we are leaving. If that note has
-        // unsaved edits and we are not still showing a preview, flush them now
-        // so the delayed job cannot write the next note's preview over a file.
-        saveJob?.cancel()
-        if (!readerBodyPending && currentPath.let { s.editingBody.text != openedNoteBody }) {
-            val leaving = currentPath
-            val parent = s.editingParent
-            val text = s.editingBody.text
-            val created = s.tree.notes.firstOrNull { it.path == leaving }?.createdMillis ?: 0L
-            viewModelScope.launch { repo.write(leaving, parent, text, created) }
-        }
-
-        val titleLine = readerTitle(target.path)
-        val titleTfv = TextFieldValue(titleLine, TextRange(titleLine.length))
-        val cachedBody = prefetchCache.remove(target.path)
-
-        if (cachedBody != null) {
-            // Full body available synchronously — open with no pending load.
-            readerBodyPending = false
-            val bodyTfv = TextFieldValue(cachedBody, TextRange(0))
-            openedNoteTitle = titleLine
-            openedNoteBody = cachedBody
-            history.reset(EditorSnapshot(titleTfv, bodyTfv))
-            _ui.update {
-                it.copy(
-                    editorMode = EditorMode.RENDER,
-                    editingPath = target.path,
-                    editingParent = target.parent,
-                    editingTitle = titleTfv,
-                    editingBody = bodyTfv,
-                    canUndo = false, canRedo = false,
-                )
-            }
+        if (target.path == _ui.value.editingPath) return
+        leaveCurrent()
+        val title = readerTitle(target.path)
+        val body = prefetchCache.remove(target.path)
+        if (body != null) {
+            startSession(Session(target.path, target.parent, body, body, title, isNew = false), title, body, EditorMode.RENDER)
             return
         }
-
-        // No prefetched body: show preview text display-only while full body loads.
-        // readerBodyPending blocks autosave, close-save, and edits so the preview
-        // cannot be written back over the real note.
-        readerBodyPending = true
-        val previewTfv = TextFieldValue(target.preview, TextRange(0))
-        openedNoteTitle = titleLine
-        openedNoteBody = target.preview
-        history.reset(EditorSnapshot(titleTfv, previewTfv))
-        _ui.update {
-            it.copy(
-                editorMode = EditorMode.RENDER,
-                editingPath = target.path,
-                editingParent = target.parent,
-                editingTitle = titleTfv,
-                editingBody = previewTfv,
-                canUndo = false, canRedo = false,
-            )
-        }
+        val s = Session(target.path, target.parent, "", "", title, isNew = false, loading = true)
+        startSession(s, title, target.preview, EditorMode.RENDER)
+        val pending = lastSave
         viewModelScope.launch {
-            var body = repo.read(target.path)
-            if (body == null) { delay(80.milliseconds); body = repo.read(target.path) }
-            body ?: return@launch
-            if (_ui.value.editingPath != target.path) return@launch
-            if (!readerBodyPending) return@launch
-            val userEdited = history.canUndo
-            readerBodyPending = false
-            openedNoteBody = body
-            if (userEdited) return@launch
-            val bodyTfv = TextFieldValue(body, TextRange(0))
+            pending?.join()
+            val read = repo.read(target.path) ?: return@launch
+            if (session !== s) return@launch
+            s.loading = false
+            s.openedBody = read
+            s.diskBody = read
+            val bodyTfv = TextFieldValue(read, TextRange(0))
             history.reset(EditorSnapshot(_ui.value.editingTitle, bodyTfv))
             _ui.update { it.copy(editingBody = bodyTfv, canUndo = false, canRedo = false) }
+            if (s.hasPendingRating) { s.hasPendingRating = false; setRatingInEditor(s.pendingRating) }
         }
     }
 
-    fun closeEditor(navigate: Boolean = true) {
-        // A swipe that is still showing the preview must not write that preview to disk.
-        if (readerBodyPending) {
-            readerBodyPending = false
-            saveJob?.cancel()
-            _ui.update {
-                it.copy(
-                    screen = if (navigate) Screen.LIST else it.screen,
-                    editorMode = EditorMode.EDIT,
-                    editingPath = null, editingParent = "",
-                    editingTitle = TextFieldValue(""), editingBody = TextFieldValue(""),
-                    canUndo = false, canRedo = false,
-                    readerContext = null,
-                    wikiLinkBackStack = if (navigate) emptyList() else it.wikiLinkBackStack,
-                )
-            }
-            return
-        }
-        // Snapshot the editor contents BEFORE we swap to LIST so the background
-        // save sees them, but flip the screen immediately so the user sees no delay.
-        val s = _ui.value
-        val path = s.editingPath
-        val parent = s.editingParent
-        val titleText = s.editingTitle.text
-        val bodyText = s.editingBody.text
-        saveJob?.cancel()
+    fun closeEditor() {
+        saveCurrent(leaving = true)
         _ui.update {
             it.copy(
-                screen = if (navigate) Screen.LIST else it.screen,
+                screen = Screen.LIST,
                 editorMode = EditorMode.EDIT,
                 editingPath = null, editingParent = "",
                 editingTitle = TextFieldValue(""), editingBody = TextFieldValue(""),
                 canUndo = false, canRedo = false,
                 readerContext = null,
-                wikiLinkBackStack = if (navigate) emptyList() else it.wikiLinkBackStack,
+                wikiLinkBackStack = emptyList(),
             )
         }
-        // Detect real edits up front. Opening a note and closing it unchanged must not write
-        // the file (that would bump its modified date and reorder the list) nor rename it.
-        // Inject any missing quote hashtags into the body before saving so they land
-        // on disk in one write and appear immediately in the list — not during editing.
-        // Only when the body was edited: viewing an unchanged note never writes it (this also
-        // keeps the first launch on an existing folder read-only, see indexOnlySession).
-        val existingTags = HASHTAG_REGEX.findAll(bodyText).map { it.groupValues[1].lowercase() }.toHashSet()
-        val missingQuoteTags = if (bodyText == openedNoteBody) emptyList()
-            else detectQuoteTags(bodyText).filter { it.lowercase() !in existingTags }
-        val withQuoteTags = if (missingQuoteTags.isNotEmpty()) {
-            val trimmed = bodyText.trimEnd()
-            val suffix = missingQuoteTags.joinToString(" ") { "#$it" }
-            if (trimmed.substringAfterLast('\n').trimStart().startsWith("#")) "$trimmed $suffix "
-            else "$trimmed\n\n$suffix "
-        } else bodyText
-        // Refresh the reserved shape tags — but ONLY when the user actually edited the body.
-        // The startup pass tags every note, so opening and closing an unchanged note must still
-        // be a no-op (writing would bump its mtime and reorder the list just from viewing).
-        val userEditedBody = withQuoteTags != openedNoteBody
-        val finalBodyText = if (userEditedBody)
-            LengthTags.apply(withQuoteTags, _ui.value.reservedLengthTagsEnabled)
-        else withQuoteTags
+    }
 
-        val bodyChanged = finalBodyText != openedNoteBody
-        val titleChanged = titleText != openedNoteTitle
-        val isNewNote = path == pendingNewNotePath
-        viewModelScope.launch {
-            if (path != null && !path.startsWith("content://")) {
-                if (!bodyChanged && !titleChanged && !isNewNote) {
-                    // Existing note opened without edits — leave the file and its timestamps
-                    // completely alone (no write, no reorder). A brand-new note still falls
-                    // through so it gets inserted into the list and can scroll into view.
-                    return@launch
-                }
-                val existingCreated = _ui.value.tree.notes.firstOrNull { it.path == path }?.createdMillis ?: 0L
-                val wrote = if (bodyChanged) {
-                    runCatching { repo.write(path, parent, finalBodyText, existingCreated) }
-                        .onFailure { CrashReporter.report(app, "closeEditor.write.throw", it) }
-                        .getOrDefault(false)
-                } else true
-                if (bodyChanged && !wrote) {
-                    CrashReporter.report(app, "closeEditor.save",
-                        IllegalStateException("write returned false bodyLen=${finalBodyText.length}"))
-                }
-                val renamedUri: String? = if (wrote && titleChanged && titleText.isNotBlank()) {
-                    // Blank title → leave the file name as-is (default "Untitled" notes open
-                    // with an empty field; closing without typing must not rename the file).
-                    runCatching { repo.rename(path, titleText) }
-                        .onFailure { CrashReporter.report(app, "closeEditor.rename.throw", it) }
-                        .getOrNull()
-                } else null
-                val finalUri = renamedUri ?: path
-                // SAF providers (Samsung's ExternalStorageProvider in particular) often
-                // serve stale child-listings right after createFile, so refreshTree's
-                // listFiles() walk won't see a brand-new note until the provider's cache
-                // catches up — which can take until the app is restarted. Splice the just-
-                // saved note into the in-memory tree directly so the user sees it
-                // immediately. Source the preview from a fresh read of the persisted file
-                // (not the editor buffer) so the list can't desync with disk; if the read
-                // fails, skip the optimistic insert and let refreshTree do its thing.
-                val persisted = runCatching { repo.read(finalUri) }.getOrNull()
-                if (persisted != null) {
-                    val now = System.currentTimeMillis()
-                    val original = _ui.value.tree.notes.firstOrNull { it.path == path || it.path == finalUri }
-                    val fileName = fileNameFor(finalUri).ifBlank { "Untitled.md" }
-                    // Only a real content write advances the modified date; a rename-only close
-                    // keeps the file's existing mtime (renaming doesn't touch it).
-                    val mtime = if (bodyChanged) now else (original?.modifiedMillis ?: now)
-                    // Re-derive tags/label from the persisted text so hashtags the user just
-                    // typed appear in the list row immediately. Reusing original?.tags kept the
-                    // stale set until the next restart re-read them from the index cache.
-                    val meta = runCatching {
-                        com.marsglorious.hashnote.data.extractMeta(finalUri, parent, fileName, persisted, mtime)
-                    }.getOrNull()
-                    val justSaved = Note(
-                        path = finalUri, parent = parent,
-                        title = com.marsglorious.hashnote.data.titleFromFileName(fileName),
-                        preview = persisted.take(200),
-                        modifiedMillis = mtime,
-                        createdMillis = original?.createdMillis ?: now,
-                        tags = meta?.tags ?: original?.tags ?: emptyList(),
-                        label = meta?.label ?: original?.label,
-                    )
-                    if (finalUri != path) suppressPath(path)
-                    optimisticPaths.add(finalUri)
-                    if (isNewNote) pendingNewNotePath = null
-                    _ui.update { st ->
-                        val rest = st.tree.notes.filter { it.path != path && it.path != finalUri }
-                        val merged = (listOf(justSaved) + rest).sortedWith(stableDisplayDesc)
-                        // Only a brand-new note that actually lands at the top of the list
-                        // makes the list scroll up; every other edit leaves scroll untouched.
-                        val toTop = isNewNote &&
-                            isNoteAtTopOfList(finalUri, merged, st.tree.folders, st.sortMode, st.pinned)
-                        st.copy(
-                            tree = st.tree.copy(notes = merged),
-                            visibleNotes = orderedVisible(merged, st, st.tree.folders),
-                            scrollListToTop = st.scrollListToTop || toTop,
-                        )
-                    }
-                }
-            }
-            refreshTree()
-        }
+    private val editable: Boolean get() = session?.loading != true
+
+    /** Apply an edit to both fields, record it for undo, and autosave if the text changed. */
+    private fun edit(title: TextFieldValue, body: TextFieldValue) {
+        val cur = _ui.value
+        val changed = title.text != cur.editingTitle.text || body.text != cur.editingBody.text
+        history.record(EditorSnapshot(title, body))
+        _ui.update { it.copy(editingTitle = title, editingBody = body, canUndo = history.canUndo, canRedo = history.canRedo) }
+        if (changed) scheduleSave()
     }
 
     fun onTitleChange(t: TextFieldValue) {
-        if (readerBodyPending) return
-        history.record(EditorSnapshot(t, _ui.value.editingBody))
-        _ui.update { it.copy(editingTitle = t, canUndo = history.canUndo, canRedo = history.canRedo) }
-        scheduleSave()
+        if (editable) edit(t, _ui.value.editingBody)
     }
 
     fun onBodyChange(b: TextFieldValue) {
-        if (readerBodyPending) return
-        val next = continueListInput(_ui.value.editingBody, b) ?: b
-        history.record(EditorSnapshot(_ui.value.editingTitle, next))
-        _ui.update { it.copy(editingBody = next, canUndo = history.canUndo, canRedo = history.canRedo) }
-        scheduleSave()
+        if (editable) edit(_ui.value.editingTitle, continueListInput(_ui.value.editingBody, b) ?: b)
     }
 
     fun undo() {
-        if (readerBodyPending) return
+        if (!editable) return
         val prev = history.undo() ?: return
-        _ui.update { it.copy(
-            editingTitle = prev.title, editingBody = prev.body,
-            canUndo = history.canUndo, canRedo = history.canRedo,
-        ) }
+        _ui.update { it.copy(editingTitle = prev.title, editingBody = prev.body, canUndo = history.canUndo, canRedo = history.canRedo) }
         scheduleSave()
     }
 
     fun redo() {
-        if (readerBodyPending) return
+        if (!editable) return
         val next = history.redo() ?: return
-        _ui.update { it.copy(
-            editingTitle = next.title, editingBody = next.body,
-            canUndo = history.canUndo, canRedo = history.canRedo,
-        ) }
+        _ui.update { it.copy(editingTitle = next.title, editingBody = next.body, canUndo = history.canUndo, canRedo = history.canRedo) }
         scheduleSave()
     }
 
     fun format(kind: FormatKind) {
-        if (readerBodyPending) return
+        if (!editable) return
         val cur = _ui.value.editingBody
         val range = EditorHistory.safeRange(cur)
         val r = MarkdownFormat.apply(cur.text, range.first, range.last, kind)
-        val next = TextFieldValue(r.text, TextRange(r.selStart, r.selEnd))
-        history.record(EditorSnapshot(_ui.value.editingTitle, next))
-        _ui.update { it.copy(editingBody = next, canUndo = history.canUndo, canRedo = history.canRedo) }
-        scheduleSave()
+        edit(_ui.value.editingTitle, TextFieldValue(r.text, TextRange(r.selStart, r.selEnd)))
     }
 
-    private fun scheduleSave() {
-        saveJob?.cancel()
-        saveJob = viewModelScope.launch { delay(500); saveNow() }
-    }
-
-    fun saveNow() {
-        if (readerBodyPending) return
-        saveJob?.cancel()
-        val s = _ui.value
-        val path = s.editingPath ?: return
-        saveJob = viewModelScope.launch {
-            _ui.update { it.copy(isSaving = true) }
-            // Body verbatim — title is the file name and renames separately on close.
-            val existingCreated = s.tree.notes.firstOrNull { it.path == path }?.createdMillis ?: 0L
-            val bodyText = s.editingBody.text
-            val ok = runCatching { repo.write(path, s.editingParent, bodyText, existingCreated) }.getOrDefault(false)
-            if (!ok) {
-                CrashReporter.report(app, "saveNow",
-                    IllegalStateException("autosave write failed"))
-                _ui.update { it.copy(isSaving = false, lastSavedAt = System.currentTimeMillis()) }
-                return@launch
-            }
-            // Patch the note's tags and preview in the in-memory tree immediately so the
-            // listing reflects removed/added hashtags without waiting for a full refreshTree.
-            val meta = extractMeta(path, s.editingParent, File(path).name, bodyText, System.currentTimeMillis())
-            _ui.update { state ->
-                val updatedNotes = state.tree.notes.map { n ->
-                    if (n.path == path) n.copy(tags = meta.tags, preview = meta.preview) else n
-                }
-                val updatedTree = state.tree.copy(notes = updatedNotes)
-                state.copy(
-                    isSaving = false,
-                    lastSavedAt = System.currentTimeMillis(),
-                    tree = updatedTree,
-                    visibleNotes = orderedVisible(updatedTree.notes, state, updatedTree.folders),
-                )
-            }
-        }
+    /** Replace the body text (tags, ratings, images): one undo step, cursor at [cursor] (default: end). */
+    private fun setBodyText(text: String, cursor: Int = text.length) {
+        if (editable) edit(_ui.value.editingTitle, TextFieldValue(text, TextRange(cursor)))
     }
 
     /** Share a note from the list — reads the body fresh so the share always matches disk. */
@@ -1466,6 +1295,7 @@ class AppViewModel(
      * Also updates editingBody if this note is currently open in the editor.
      */
     fun setRating(path: String, rating: NoteRating?) {
+        if (path == session?.path) { setRatingInEditor(rating); return }
         val note = _ui.value.tree.notes.firstOrNull { it.path == path } ?: return
         val ratingKeys = NoteRating.entries.map { it.key }.toSet()
         // Optimistic: update tags so the chip shows immediately
@@ -1477,14 +1307,9 @@ class AppViewModel(
                 if (n.path == path) n.copy(tags = newTags) else n
             }
             val updatedTree = state.tree.copy(notes = updatedNotes)
-            // If this note is open in the editor, patch the body text too
-            val editingBody = if (state.editingPath == path)
-                state.editingBody.copy(text = applyRatingToBody(state.editingBody.text, rating))
-            else state.editingBody
             state.copy(
                 tree = updatedTree,
                 visibleNotes = orderedVisible(updatedNotes, state, updatedTree.folders),
-                editingBody = editingBody,
             )
         }
         viewModelScope.launch {
@@ -1492,13 +1317,11 @@ class AppViewModel(
         }
     }
 
-    /** Set rating from inside the editor — modifies the body text directly. */
+    /** Set the rating of the open note: an ordinary edit (undo-able, saved by the one save routine). */
     fun setRatingInEditor(rating: NoteRating?) {
-        _ui.update { s ->
-            val newText = applyRatingToBody(s.editingBody.text, rating)
-            s.copy(editingBody = s.editingBody.copy(text = newText, selection = TextRange(newText.length)))
-        }
-        scheduleSave()
+        val s = session
+        if (s != null && s.loading) { s.pendingRating = rating; s.hasPendingRating = true; return }
+        setBodyText(applyRatingToBody(_ui.value.editingBody.text, rating))
     }
 
     fun openNoteMenu(path: String) { _ui.update { it.copy(noteMenuFor = path) } }
@@ -1585,12 +1408,10 @@ class AppViewModel(
         viewModelScope.launch {
             val moved = repo.moveToTrash(noteUri)
             if (!moved) {
-                // Optimistic remove lied to the user — put the note back so it isn't lost
-                // from view, and report so the failure is visible.
+                // Put the note back in the list and say so.
                 unsuppressPath(noteUri)
-                refreshTreeAwait()
-                CrashReporter.report(app, "deleteToTrash",
-                    IllegalStateException("moveToTrash returned false"))
+                failed("Couldn't move the note to Trash.")
+                refreshTree()
                 return@launch
             }
             // Refresh main tree (off-screen) and trash listing (the one user sees).
@@ -1865,22 +1686,10 @@ class AppViewModel(
             trimmed.substringAfterLast('\n').trimStart().startsWith("#") -> "$trimmed #$tag "
             else -> "$trimmed\n\n#$tag "
         }
-        val next = androidx.compose.ui.text.input.TextFieldValue(
-            newText, androidx.compose.ui.text.TextRange(newText.length)
-        )
-        history.record(EditorSnapshot(_ui.value.editingTitle, next))
-        val tagLower = tag.lowercase()
-        val newSuggestions = if (_ui.value.hashtagSuggestions.any { it.tag.lowercase() == tagLower }) {
-            _ui.value.hashtagSuggestions
-        } else {
-            _ui.value.hashtagSuggestions + HashtagSuggestion(tag = tag, noteCount = 1, score = 0)
+        setBodyText(newText)
+        if (_ui.value.hashtagSuggestions.none { it.tag.equals(tag, ignoreCase = true) }) {
+            _ui.update { it.copy(hashtagSuggestions = it.hashtagSuggestions + HashtagSuggestion(tag = tag, noteCount = 1, score = 0)) }
         }
-        _ui.update { it.copy(
-            editingBody = next,
-            canUndo = history.canUndo, canRedo = history.canRedo,
-            hashtagSuggestions = newSuggestions,
-        ) }
-        scheduleSave()
     }
 
     fun insertImage(uri: android.net.Uri) {
@@ -1891,11 +1700,7 @@ class AppViewModel(
             val cursor = cur.selection.start.coerceIn(0, cur.text.length)
             val snippet = "\n![](attachments/$filename)\n"
             val newText = cur.text.substring(0, cursor) + snippet + cur.text.substring(cursor)
-            val newCursor = cursor + snippet.length
-            val next = TextFieldValue(newText, TextRange(newCursor))
-            history.record(EditorSnapshot(_ui.value.editingTitle, next))
-            _ui.update { it.copy(editingBody = next, canUndo = history.canUndo, canRedo = history.canRedo) }
-            scheduleSave()
+            setBodyText(newText, cursor + snippet.length)
         }
     }
 
@@ -1926,12 +1731,7 @@ class AppViewModel(
             }
         }
 
-        val next = androidx.compose.ui.text.input.TextFieldValue(
-            newText, androidx.compose.ui.text.TextRange(newText.length)
-        )
-        history.record(EditorSnapshot(_ui.value.editingTitle, next))
-        _ui.update { it.copy(editingBody = next, canUndo = history.canUndo, canRedo = history.canRedo) }
-        scheduleSave()
+        setBodyText(newText)
     }
 
     fun openNewFolderDialog() { _ui.update { it.copy(showNewFolderDialog = true) } }

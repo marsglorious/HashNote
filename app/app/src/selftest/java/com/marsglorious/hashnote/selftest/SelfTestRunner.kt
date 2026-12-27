@@ -212,14 +212,25 @@ class SelfTestRunner(
             s.fs.resetCounts(); s.open("C.md"); s.closeNote()
             expect(0, s.fs.writes.get()); expect(OLD, f.lastModified())
         }
-        case("Saving", "Moving the cursor does not rewrite the note",
-            known = "A cursor move triggers an autosave that bumps the modified time") {
+        case("Saving", "Moving the cursor does not rewrite the note") {
             val f = s.put("D.md", "some text", OLD); s.load(); s.open("D.md")
             val b = s.state().editingBody
             main { s.vm.onBodyChange(b.copy(selection = TextRange(4))) }
             delay(900); s.idle()
             s.closeNote()
             expect(OLD, f.lastModified())
+        }
+        case("Saving", "Undo after an autosave, then a quick close, is saved") {
+            val f = s.put("U.md", "original", OLD); s.load(); s.open("U.md")
+            s.typeBody(" typed", 20); delay(900); s.idle()
+            expect("original typed", f.readText())
+            main { s.vm.undo() }; s.closeNote()
+            expect("original", f.readText())
+        }
+        case("Saving", "A new note left empty leaves no file") {
+            val before = s.dir.list()!!.toSet()
+            main { s.vm.newNote() }; s.await("editor") { it.screen == Screen.EDITOR }; s.closeNote()
+            expect(before, s.dir.list()!!.toSet())
         }
         case("Saving", "Switching notes before autosave keeps each note's text") {
             s.put("E.md", "alpha", OLD); s.put("F.md", "beta", OLD); s.load()
@@ -291,8 +302,7 @@ class SelfTestRunner(
             delay(900); s.kill()
             expect("before after", s.f("K.md").readText())
         }
-        case("App killed", "Killed after typing a title: title survives",
-            known = "The title is only applied on close; killing the app loses it") {
+        case("App killed", "Killed after typing a title: title survives") {
             s.restart(); s.put("Untitled.md", "", OLD); s.load()
             s.open("Untitled.md"); s.title("Holiday plan"); s.typeBody("Pack bags"); delay(1500); s.kill()
             check(s.f("Holiday plan.md").exists()) { "files: ${s.dir.list()!!.toList()}" }

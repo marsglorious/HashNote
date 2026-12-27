@@ -88,7 +88,6 @@ class SavingTest : RealStackTest() {
         setBody(vm, "one two")
         vm.saveNow(); advanceTimeBy(1); runCurrent(); advanceUntilIdle()
         assertEquals("one two", file("A.md").readText())
-        assertTrue(vm.uiState.value.lastSavedAt > 0)
         assertFalse(vm.uiState.value.isSaving)
     }
 
@@ -106,7 +105,6 @@ class SavingTest : RealStackTest() {
         assertEquals("untouched body", f.readText())
     }
 
-    @KnownBug("Moving the cursor (no text change) triggers an autosave that rewrites the file and bumps its modified time")
     @Test fun cursorMoveOnly_doesNotRewriteFile() = test {
         val f = put("Keep.md", "some text here", OLD)
         val vm = newVm(); load(vm)
@@ -119,7 +117,6 @@ class SavingTest : RealStackTest() {
         assertEquals("modified time must not change", OLD, f.lastModified())
     }
 
-    @KnownBug("Typing then undoing back to the original text still autosaves, bumping the modified time of an unchanged note")
     @Test fun editThenUndoToOriginal_doesNotChangeModifiedTime() = test {
         val f = put("Keep.md", "original", OLD)
         val vm = newVm(); load(vm)
@@ -201,7 +198,6 @@ class SavingTest : RealStackTest() {
         assertEquals("before typed", file("A.md").readText())
     }
 
-    @KnownBug("A new title is only applied (file renamed) when the editor is closed; if the app is killed while backgrounded the typed title is lost")
     @Test fun killedAfterTypingTitle_titleSurvives() = test {
         put("Untitled.md", "", OLD)
         val vm = newVm(); load(vm)
@@ -459,14 +455,106 @@ class SavingTest : RealStackTest() {
         assertEquals(before, vm2.visibleTitles())
     }
 
-    @Test fun saveFailure_isReported_notSilent() = test {
+    @Test fun saveFailure_isShownToTheUser_andTheTextIsKept() = test {
         val f = put("Locked.md", "locked", OLD)
         val vm = newVm(); load(vm)
         open(vm, "Locked.md")
         f.setWritable(false)
         typeBody(vm, " edit")
         close(vm)
+        assertNotNull("a failed save must be shown", vm.uiState.value.message)
+        assertEquals("the note stays open", Screen.EDITOR, vm.uiState.value.screen)
+        assertEquals("the unsaved text is kept", "locked edit", vm.uiState.value.editingBody.text)
+        assertNoCrashReport()
         f.setWritable(true)
-        assertNotNull("a failed save must be reported", lastCrash())
+        close(vm)
+        assertTrue(f.readText().startsWith("locked edit"))
+    }
+
+    // ── the one save routine: review bugs ────────────────────────────────────
+
+    @Test fun undoAfterAutosave_thenQuickClose_isSaved() = test {
+        val f = put("U.md", "original", OLD)
+        val vm = newVm(); load(vm)
+        open(vm, "U.md")
+        typeBody(vm, " typed")
+        advanceTimeBy(700); advanceUntilIdle()
+        assertEquals("autosave wrote the typing", "original typed", f.readText())
+        vm.undo(); runCurrent()
+        close(vm)   // well inside the 500 ms autosave pause
+        assertEquals("the undo must reach the disk", "original", f.readText())
+    }
+
+    @Test fun newNoteLeftEmpty_leavesNoFileBehind() = test {
+        val vm = newVm(); load(vm)
+        vm.newNote(); advanceUntilIdle()
+        assertEquals(Screen.EDITOR, vm.uiState.value.screen)
+        close(vm)
+        assertEquals(emptyList<String>(), root.list()!!.toList())
+        assertTrue(vm.uiState.value.tree.notes.isEmpty())
+    }
+
+    @Test fun newNoteWithOnlyATitle_isKept() = test {
+        val vm = newVm(); load(vm)
+        vm.newNote(); advanceUntilIdle()
+        setTitle(vm, "Just a title")
+        close(vm)
+        assertTrue(file("Just a title.md").exists())
+    }
+
+    @Test fun titleTypedThenReaderSwipe_isApplied() = test {
+        put("A.md", "alpha", OLD)
+        put("B.md", "beta", OLDER)
+        val vm = newVm(); load(vm)
+        open(vm, "A.md")
+        setTitle(vm, "Alpha renamed")
+        vm.toggleEditorMode(); runCurrent()
+        val next = vm.peekAdjacentNote(+1) ?: vm.peekAdjacentNote(-1)
+        vm.navigateReaderTo(next!!); advanceUntilIdle()
+        assertTrue(root.list()!!.toList().toString(), file("Alpha renamed.md").exists())
+        assertEquals("alpha", file("Alpha renamed.md").readText())
+    }
+
+    @Test fun ratingWhileTheReaderIsStillLoading_isNotLost() = test {
+        put("A.md", "alpha", OLD)
+        put("B.md", "beta body that is longer than its preview", OLDER)
+        val vm = newVm(); load(vm)
+        open(vm, "A.md")
+        vm.toggleEditorMode(); runCurrent()
+        val next = vm.peekAdjacentNote(+1) ?: vm.peekAdjacentNote(-1)
+        vm.navigateReaderTo(next!!)              // body still loading
+        vm.setRatingInEditor(NoteRating.GOOD)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.editingBody.text.endsWith("#good"))
+        close(vm)
+        assertTrue(file("B.md").readText().startsWith("beta body that is longer than its preview\n\n#good"))  // STEP4: exact
+    }
+
+    @Test fun openingANoteWhileItsSaveIsLanding_showsTheSavedText() = test {
+        put("A.md", "one", OLD)
+        val vm = newVm(); load(vm)
+        open(vm, "A.md")
+        setBody(vm, "one two")
+        vm.closeEditor()
+        vm.openNote(vm.note("A.md")); advanceUntilIdle()
+        assertTrue(vm.uiState.value.editingBody.text.startsWith("one two"))  // STEP4: exact
+    }
+
+    @Test fun defaultUntitledNote_opensWithEmptyTitle_andClosingDoesNotRenameIt() = test {
+        put("Untitled 3.md", "body", OLD)
+        val vm = newVm(); load(vm)
+        open(vm, "Untitled 3.md")
+        assertEquals("", vm.uiState.value.editingTitle.text)
+        close(vm)
+        assertTrue(file("Untitled 3.md").exists())
+        assertEquals(OLD, file("Untitled 3.md").lastModified())
+    }
+
+    @Test fun pinFollowsRename() = test {
+        put("Old.md", "x", OLD)
+        val vm = newVm(); load(vm)
+        vm.togglePin(file("Old.md").absolutePath); runCurrent()
+        open(vm, "Old.md"); setTitle(vm, "New"); close(vm)
+        assertEquals(setOf(file("New.md").absolutePath), vm.uiState.value.pinned)
     }
 }

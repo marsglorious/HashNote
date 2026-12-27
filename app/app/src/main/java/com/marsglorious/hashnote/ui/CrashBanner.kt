@@ -74,6 +74,23 @@ fun CrashBanner(report: String, onDismiss: () -> Unit) {
     }
 }
 
+/** A short message for the user (a failed save, a folder that exists). Not a crash. */
+@Composable
+fun MessageBanner(message: String, onDismiss: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MdColors.SurfaceHi)
+            .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+    ) {
+        Text(message, color = MdColors.OnSurface, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+        IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, "Dismiss", tint = MdColors.OnSurfaceDim) }
+    }
+}
+
 private fun copy(ctx: Context, text: String) {
     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("HashNote crash", text))
