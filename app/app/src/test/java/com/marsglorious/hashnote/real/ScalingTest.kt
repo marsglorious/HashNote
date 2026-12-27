@@ -75,7 +75,7 @@ class ScalingTest : RealStackTest() {
         val warmStartMs = ms { startApp(vm) }
         assertEquals(n, vm.uiState.value.tree.notes.size)
 
-        val searchMs = median((1..5).map { ms { repo.search("meeting", emptyList()) } })
+        val searchMs = repo.cachedNotes().let { all -> median((1..5).map { ms { repo.search("meeting", all) } }) }
         // Per keystroke through the view model (debounce is virtual time, so this is pure work).
         val keystrokes = listOf("m", "me", "mee", "meet", "meeti", "meetin", "meeting").map { q ->
             ms { vm.setQuery(q); advanceUntilIdle() }

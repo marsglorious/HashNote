@@ -118,18 +118,31 @@ open class NoteRepository(
         }
     }
 
-    open suspend fun search(query: String, fallback: List<Note>, limit: Int = 200): List<Note> =
-        withContext(cpu) {
-            val q = query.trim()
-            if (q.isEmpty()) return@withContext fallback
-            if (index != null) {
-                runCatching { index.query(q, limit.toUInt()).map { Note.fromMeta(it) } }
-                    .getOrDefault(emptyList())
-            } else {
-                searchNotes(fallback.map { it.toMeta() }, q, limit.toUInt())
-                    .map { Note.fromMeta(it) }
-            }
+    /**
+     * The one search (docs/PLAN.md §3) over [notes]: every word must match, best first, newest
+     * first on ties, no cap. Bodies come from the index; without one, the list preview is used.
+     */
+    open suspend fun search(query: String, notes: List<Note>): List<SearchHit> = withContext(cpu) {
+        val words = NoteSearch.words(query)
+        if (words.isEmpty()) return@withContext emptyList()
+        val byPath = notes.associateBy { it.path }
+        val hits = ArrayList<SearchHit>()
+        fun consider(n: Note, tags: List<String>, body: String) {
+            val score = NoteSearch.score(words, n.title, tags, body) ?: return
+            hits += NoteSearch.hit(words, score, n.path, n.title, n.preview, body)
         }
+        val idx = index
+        if (idx != null) {
+            runCatching { idx.candidates(words) { path, tags, body -> byPath[path]?.let { consider(it, tags, body) } } }
+        } else {
+            for (n in notes) consider(n, n.tags, n.preview)
+        }
+        hits.sortedWith(
+            compareByDescending<SearchHit> { it.score }
+                .thenByDescending { byPath[it.path]?.modifiedMillis ?: 0L }
+                .thenBy { it.path }
+        )
+    }
 
     open suspend fun read(path: String): String? = withContext(io) {
         fs.readTextOrNull(path)

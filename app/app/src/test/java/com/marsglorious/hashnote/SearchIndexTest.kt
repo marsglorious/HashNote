@@ -1,5 +1,6 @@
 package com.marsglorious.hashnote
 
+import com.marsglorious.hashnote.data.NoteSearch
 import com.marsglorious.hashnote.data.SearchIndex
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -14,6 +15,8 @@ import java.io.File
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class SearchIndexTest {
+    private fun SearchIndex.paths(q: String) = buildList { candidates(NoteSearch.words(q)) { p, _, _ -> add(p) } }
+
 
     private val dbFile: File by lazy {
         File.createTempFile("bn-index-${System.nanoTime()}", ".db").also { it.delete() }
@@ -30,9 +33,9 @@ class SearchIndexTest {
         val all = idx.allSorted(10u)
         assertEquals(listOf("/n/new.md", "/n/old.md"), all.map { it.path })
 
-        val hits = idx.query("zanzibar", 10u)
+        val hits = idx.paths("zanzibar")
         assertEquals(1, hits.size)
-        assertEquals("/n/new.md", hits[0].path)
+        assertEquals("/n/new.md", hits[0])
 
         idx.upsert("/n/old.md", "/n", "Old Note v2", "updated", null, emptyList(), 400L, 0L)
         assertEquals(2, idx.allSorted(10u).size)
@@ -57,13 +60,9 @@ class SearchIndexTest {
         idx.upsert("/n/c.md", "/n", "unrelated", "nothing here", null, emptyList(), 300L, 0L)
 
         // Query for literal "%" should only match the percent note, not everything.
-        val pctHits = idx.query("%", 10u)
-        assertTrue("% query hits the percent note", pctHits.any { it.title == "50% done" })
-        assertTrue("% query does not match unrelated note", pctHits.none { it.title == "unrelated" })
+        assertEquals(listOf("/n/a.md"), idx.paths("%"))
 
         // Query for literal "_" should only match the underscore note.
-        val usHits = idx.query("_", 10u)
-        assertTrue("_ query hits the underscore note", usHits.any { it.title == "wild_card" })
-        assertTrue("_ query does not match unrelated note", usHits.none { it.title == "unrelated" })
+        assertEquals(listOf("/n/b.md"), idx.paths("_"))
     }
 }

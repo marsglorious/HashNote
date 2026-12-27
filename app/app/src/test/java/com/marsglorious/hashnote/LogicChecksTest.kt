@@ -16,7 +16,6 @@ import com.marsglorious.hashnote.data.foldersFromNotes
 import com.marsglorious.hashnote.data.resolveCreatedMillis
 import com.marsglorious.hashnote.data.safUriToFilePath
 import com.marsglorious.hashnote.data.sanitizeFileName
-import com.marsglorious.hashnote.data.searchNotes
 import com.marsglorious.hashnote.data.stableDisplayDesc
 import com.marsglorious.hashnote.data.titleFromFileName
 import com.marsglorious.hashnote.ui.editor.RenderBlock
@@ -331,41 +330,6 @@ class LogicChecksTest {
         expect(listOf("android", "kotlin"), m.tags) // sorted, deduped
     }
 
-    /** Search: title hit ranks above preview hit */
-    @Test fun searchTitleHitRanksAbovePreviewHit() {
-        val titleNote = nm("/t.md", title = "kotlin tips", preview = "")
-        val previewNote = nm("/p.md", title = "misc", preview = "about kotlin")
-        val results = searchNotes(listOf(titleNote, previewNote), "kotlin", 10u)
-        expect("/t.md", results.first().path)
-    }
-
-    /** Search: label hit ranks above preview hit */
-    @Test fun searchLabelHitRanksAbovePreviewHit() {
-        val labelNote = nm("/l.md", title = "note", label = "kotlin")
-        val previewNote = nm("/p.md", title = "other", preview = "kotlin tips")
-        val results = searchNotes(listOf(previewNote, labelNote), "kotlin", 10u)
-        expect("/l.md", results.first().path)
-    }
-
-    /** Search: empty query returns all notes newest first */
-    @Test fun searchEmptyQueryReturnsAllNotesNewestFirst() {
-        val notes = listOf(nm("/a.md", mtime = 1000), nm("/b.md", mtime = 3000), nm("/c.md", mtime = 2000))
-        val got = searchNotes(notes, "", 10u).map { it.path }
-        expect(listOf("/b.md", "/c.md", "/a.md"), got)
-    }
-
-    /** Search: no match returns empty list */
-    @Test fun searchNoMatchReturnsEmptyList() {
-        val notes = listOf(nm("/a.md", title = "hello", preview = "world"))
-        require(searchNotes(notes, "xyzzy", 10u).isEmpty()) { "expected no results" }
-    }
-
-    /** Search: limit respected */
-    @Test fun searchLimitRespected() {
-        val notes = (1..20).map { nm("/$it.md", title = "note $it") }
-        val results = searchNotes(notes, "note", 5u)
-        require(results.size == 5) { "expected 5 results, got ${results.size}" }
-    }
 
     /** File I/O: write then read round-trips (real disk) */
     @Test fun fileIOWriteThenReadRoundTripsRealDisk() {

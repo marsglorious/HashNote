@@ -256,15 +256,17 @@ class SelfTestRunner(
             expect(listOf("Deep"), s.search("café")); expect(listOf("Deep"), s.search("ärger"))
         }
         case("Search", "Emoji and hashtag") { expect(listOf("Deep"), s.search("🍕")); expect(listOf("Deep"), s.search("#todo")) }
-        case("Search", "Several words find notes with all of them",
-            known = "Multi-word search matches ANY word") { expect(listOf("Both"), s.search("milk eggs")) }
-        case("Search", "Best match first", known = "Results are ordered by date, not relevance") {
+        case("Search", "Several words find notes with all of them") { expect(listOf("Both"), s.search("milk eggs")) }
+        case("Search", "Best match first") {
             expect("Paris", s.search("paris").first())
         }
-        case("Search", "Search stays applied after a background refresh",
-            known = "Any list update during a search shows ALL notes") {
+        case("Search", "Search stays applied after a background refresh") {
             s.search("zebra"); main { s.vm.refreshTree() }; s.idle()
             expect(listOf("Deep"), s.titles())
+        }
+        case("Search", "Tag search finds that tag only") {
+            s.put("Homework.md", pad + "homework for #school\n", OLD); main { s.vm.refreshTree() }; s.idle()
+            expect(listOf("Deep"), s.search("#todo")); expect(listOf("Homework"), s.search("#school"))
         }
         case("Search", "Fast typing shows only the final query's results") {
             for (q in listOf("z", "ze", "zeb", "zebr")) { main { s.vm.setQuery(q) }; delay(25) }
@@ -351,7 +353,7 @@ class SelfTestRunner(
             check(s.state().tree.notes.size == n) { "list has ${s.state().tree.notes.size} notes" }
         }
         case("Timing $n", "Index cache read") { time("cache read", n, median(3) { s.repo.cachedNotes() }) }
-        case("Timing $n", "Search in index (raw)") { time("search (index)", n, median(5) { s.repo.search("meeting", emptyList()) }) }
+        case("Timing $n", "Search in index (raw)") { time("search (index)", n, s.repo.cachedNotes().let { all -> median(5) { s.repo.search("meeting", all) } }) }
         case("Timing $n", "Search per keystroke through the app (incl. 90 ms debounce)") {
             val per = mutableListOf<Double>()
             for (q in listOf("m", "me", "mee", "meet", "meeti", "meetin", "meeting")) {

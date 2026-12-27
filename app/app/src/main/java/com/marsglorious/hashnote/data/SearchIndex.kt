@@ -13,8 +13,6 @@ import android.database.sqlite.SQLiteDatabase
  * All access is serialised (`@Synchronized`); SQLiteDatabase is itself thread-safe, but this
  * mirrors the single-connection mutex the Rust version used and keeps [retain] atomic.
  */
-private val WHITESPACE_REGEX = Regex("\\s+")
-
 class SearchIndex(dbPath: String) {
 
     private val db: SQLiteDatabase =
@@ -89,64 +87,22 @@ class SearchIndex(dbPath: String) {
         }
     }
 
-    /** Full-text-ish search: score title/label/body term hits in Kotlin, best matches first. */
+    /**
+     * Hand every note that could contain all [words] to [each] (path, tags, body). The SQL LIKE
+     * filter is only a cheap pre-filter for plain-ASCII words (SQLite folds only ASCII case);
+     * the caller applies the real rule, [NoteSearch.score].
+     */
     @Synchronized
-    fun query(q: String, limit: UInt): List<NoteMeta> {
-        val trimmed = q.trim()
-        if (trimmed.isEmpty()) return allSorted(limit)
-        val terms = trimmed.lowercase().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
-
-        // Pre-filter with LIKE so we only load bodies of rows that could possibly match.
-        // Escape LIKE special chars (% and _) so a literal "%" in a query doesn't expand.
+    fun candidates(words: List<String>, each: (path: String, tags: List<String>, body: String) -> Unit) {
         fun escapeLike(s: String) = s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        val likeClause = terms.indices.joinToString(" OR ") {
-            "(title LIKE ? ESCAPE '\\' OR label LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
+        val ascii = words.map { it.removePrefix("#") }.filter { w -> w.isNotEmpty() && w.all { it.code < 128 } }
+        val where = if (ascii.isEmpty()) "" else "WHERE " + ascii.joinToString(" AND ") {
+            "(title LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')"
         }
-        val params = terms.flatMap { t ->
-            val e = "%${escapeLike(t)}%"
-            listOf(e, e, e)
-        }.toTypedArray()
-
-        val scored = ArrayList<Pair<Long, NoteMeta>>()
-        db.rawQuery(
-            "SELECT path, parent, title, body, modified, created, tags, label FROM notes WHERE $likeClause",
-            params,
-        ).use { c ->
-
-            while (c.moveToNext()) {
-                val body = c.getString(3) ?: ""
-                val title = c.getString(2) ?: ""
-                val label = c.getString(7)
-                val titleL = title.lowercase()
-                val bodyL = body.lowercase()
-                val labelL = (label ?: "").lowercase()
-                var score = 0L
-                for (t in terms) {
-                    if (titleL.contains(t)) score += 100
-                    if (labelL.contains(t)) score += 60
-                    if (bodyL.contains(t)) score += 20
-                }
-                if (score > 0L) {
-                    scored += score to NoteMeta(
-                        path = c.getString(0) ?: "",
-                        parent = c.getString(1) ?: "",
-                        title = title,
-                        preview = body.take(180),
-                        modifiedMillis = c.getLong(4),
-                        createdMillis = c.getLong(5),
-                        tags = splitTags(c.getString(6)),
-                        label = label,
-                    )
-                }
-            }
+        val params = ascii.flatMap { w -> List(3) { "%${escapeLike(w)}%" } }.toTypedArray()
+        db.rawQuery("SELECT path, tags, body FROM notes $where", params).use { c ->
+            while (c.moveToNext()) each(c.getString(0) ?: "", splitTags(c.getString(1)), c.getString(2) ?: "")
         }
-        return scored
-            .sortedWith(
-                compareByDescending<Pair<Long, NoteMeta>> { it.first }
-                    .thenByDescending { it.second.modifiedMillis }
-            )
-            .take(limit.toInt())
-            .map { it.second }
     }
 
     /** Drop every note whose path isn't in [alivePaths] — keeps the index in sync with disk. */

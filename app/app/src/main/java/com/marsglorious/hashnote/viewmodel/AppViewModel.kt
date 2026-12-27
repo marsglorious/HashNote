@@ -13,6 +13,7 @@ import com.marsglorious.hashnote.data.FolderInfo
 import com.marsglorious.hashnote.data.MarkdownFormat
 import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.NoteRepository
+import com.marsglorious.hashnote.data.SearchHit
 import com.marsglorious.hashnote.data.TreeSnapshot
 import com.marsglorious.hashnote.data.extractMeta
 import com.marsglorious.hashnote.data.stableDisplayDesc
@@ -29,6 +30,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -188,6 +191,8 @@ data class UiState(
     val visibleNotes: List<Note> = emptyList(),
     /** Path → (title char positions, preview char positions). Empty when not searching. */
     val searchHighlights: Map<String, Pair<List<Int>, List<Int>>> = emptyMap(),
+    /** The query the shown results belong to (lags [query] while a search runs). */
+    val searchedQuery: String = "",
     val sortMode: SortMode = SortMode.DATE_DESC,
     /** Whether the folder-path line is shown under each note in the list. */
     val showFileLocation: Boolean = true,
@@ -290,6 +295,14 @@ class AppViewModel(
     // which would otherwise bump its modified date and reorder the list.
     private var openedNoteBody: String = ""
     private var openedNoteTitle: String = ""
+
+    init {
+        // Any change to the notes while a query is active re-runs the search, so results never
+        // go stale and never turn into the full list.
+        viewModelScope.launch {
+            _ui.map { it.tree }.distinctUntilChanged().collect { if (_ui.value.query.isNotBlank()) runSearch() }
+        }
+    }
 
     private fun storagePermissionGranted(): Boolean {
         storagePermissionOverride?.let { return it() }
@@ -511,6 +524,7 @@ class AppViewModel(
             if (repo.fs.getPref(PREF_INDEXED_FOLDER) != path) indexOnlySession = true
             val needsPermission = !storagePermissionGranted()
             if (previous != null && previous != path) {
+                hits = emptyList()
                 // Different folder — the old tree, expansion state, pins and pending
                 // removals all refer to paths under the previous root. Without this
                 // reset, mergeSnapshot preserves the old folder's notes as "optimistic
@@ -525,7 +539,7 @@ class AppViewModel(
                     visibleNotes = emptyList(),
                     expandedFolders = emptySet(),
                     searchHighlights = emptyMap(),
-                    query = "",
+                    query = "", searchedQuery = "",
                     listScrollIndex = 0, listScrollOffset = 0,
                     collageScrollIndex = 0, collageScrollOffset = 0,
                 ) }
@@ -771,70 +785,33 @@ class AppViewModel(
     val searchDone: StateFlow<SearchDone> = _searchDone.asStateFlow()
     private fun markSearchDone(q: String) = _searchDone.update { SearchDone(it.seq + 1, q) }
 
+    /** Results for the query in [UiState.searchedQuery], best first. Empty when not searching. */
+    private var hits: List<SearchHit> = emptyList()
+
     fun setQuery(q: String) {
         // Field update must be synchronous — see HANDOVER gotcha 8 (IME desync).
         _ui.update { it.copy(query = q) }
+        runSearch()
+    }
+
+    /** (Re)run the search for the current query, 90 ms after the last call. */
+    private fun runSearch() {
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
-            if (q.isBlank()) {
-                _ui.update { s ->
-                    if (s.query.isNotBlank()) return@update s
-                    s.copy(
-                        visibleNotes = orderedVisible(s.tree.notes, s, s.tree.folders),
-                        searchHighlights = emptyMap(),
-                    )
-                }
-                markSearchDone(q)
-                return@launch
-            }
-            // Debounce: coalesce rapid keystrokes so the filter runs once typing settles
-            // rather than on every character. Cancellation makes abandoned work cheap.
-            delay(90.milliseconds)
-            val needle = q.trim()
-            val notes = _ui.value.tree.notes
-            // Strict case-insensitive substring match on title / preview / label / tags —
-            // results the user can recognise as matches.
-            val matched = notes.filter { n ->
-                n.title.contains(needle, ignoreCase = true) ||
-                n.preview.contains(needle, ignoreCase = true) ||
-                (n.label?.contains(needle, ignoreCase = true) == true) ||
-                n.tags.any { it.contains(needle, ignoreCase = true) }
-            }
-            val highlights = matched.associate { n ->
-                n.path to (indicesOf(n.title, needle) to indicesOf(n.preview, needle))
-            }
-            // Full-text hits from the FTS index: notes whose *body* matches even though
-            // the visible title/preview doesn't. The index existed since v1.0 but search
-            // never consulted it — body text was simply unfindable.
-            val bodyHits: List<Note> = if (repo.hasNativeIndex) {
-                val substringPaths = matched.mapTo(HashSet()) { it.path }
-                val byPath = notes.associateBy { it.path }
-                runCatching { repo.search(needle, emptyList()) }.getOrDefault(emptyList())
-                    .mapNotNull { hit -> byPath[hit.path] }   // only notes that still exist in the tree
-                    .filter { it.path !in substringPaths }
-            } else emptyList()
-            val ordered = (matched + bodyHits)
-                .sortedWith(noteComparator(_ui.value.sortMode, _ui.value.pinned))
+            val q = _ui.value.query
+            if (q.isNotBlank()) delay(90.milliseconds)
+            val found = if (q.isBlank()) emptyList() else repo.search(q, _ui.value.tree.notes)
+            if (_ui.value.query != q) return@launch
+            hits = found
             _ui.update { s ->
-                if (s.query != q) return@update s
-                s.copy(visibleNotes = ordered, searchHighlights = highlights)
+                s.copy(
+                    visibleNotes = orderedVisible(s.tree.notes, s, s.tree.folders),
+                    searchHighlights = found.associate { it.path to (it.titleHighlights to it.previewHighlights) },
+                    searchedQuery = q,
+                )
             }
             markSearchDone(q)
         }
-    }
-
-    /** All character offsets where [needle] starts inside [haystack] (case-insensitive). */
-    private fun indicesOf(haystack: String, needle: String): List<Int> {
-        if (needle.isEmpty()) return emptyList()
-        val out = mutableListOf<Int>()
-        var from = 0
-        while (true) {
-            val i = haystack.indexOf(needle, from, ignoreCase = true)
-            if (i < 0) break
-            for (k in needle.indices) out += (i + k)
-            from = i + needle.length
-        }
-        return out
     }
 
     fun toggleListMode() {
@@ -851,13 +828,19 @@ class AppViewModel(
         _ui.update { it.copy(collageScrollIndex = index, collageScrollOffset = offset) }
     }
 
-    /** Visibility filter + pinned-first sort, applied together everywhere the list changes. */
-    private fun orderedVisible(notes: List<Note>, s: UiState, folders: List<FolderInfo>): List<Note> =
-        filterVisible(notes, s.query, s.expandedFolders, folders)
-            .sortedWith(noteComparator(s.sortMode, s.pinned))
+    /**
+     * What the list shows: while a query is active, the search results (best first, minus notes
+     * that are gone); otherwise the notes in expanded folders, pinned first, in the chosen order.
+     */
+    private fun orderedVisible(notes: List<Note>, s: UiState, folders: List<FolderInfo>): List<Note> {
+        if (s.query.isNotBlank()) {
+            val byPath = notes.associateBy { it.path }
+            return hits.mapNotNull { h -> byPath[h.path]?.copy(preview = h.preview) }
+        }
+        return filterVisible(notes, s.expandedFolders, folders).sortedWith(noteComparator(s.sortMode, s.pinned))
+    }
 
-    private fun filterVisible(notes: List<Note>, query: String, expanded: Set<String>, folders: List<FolderInfo>): List<Note> {
-        if (query.isNotBlank()) return notes
+    private fun filterVisible(notes: List<Note>, expanded: Set<String>, folders: List<FolderInfo>): List<Note> {
         if (folders.isEmpty()) return notes
         val rootParents = folders.filter { it.depth == 0 }.map { it.parent }.toSet()
         // Index folders by path once so the parent-chain walk below is O(1) per hop

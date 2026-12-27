@@ -52,7 +52,7 @@ class ScreenBehaviourTest {
 
     private fun listState(notes: List<Note>, query: String = "", visible: List<Note> = notes) = UiState(
         screen = Screen.LIST, hasFolder = true, folderKnown = true, initialLoadComplete = true,
-        query = query, tree = TreeSnapshot(notes, emptyList()), visibleNotes = visible,
+        query = query, searchedQuery = query, tree = TreeSnapshot(notes, emptyList()), visibleNotes = visible,
     )
 
     @KnownBug("The + (new note) button shows before a folder is chosen; tapping it fails and raises the crash banner")
@@ -67,7 +67,6 @@ class ScreenBehaviourTest {
         compose.onAllNodesWithContentDescription("New note").assertCountEquals(0)
     }
 
-    @KnownBug("A search with no matches shows a blank screen with no 'no results' message")
     @Test fun searchWithNoMatches_saysSo() {
         compose.setContent { HashNoteTheme { NoteListScreen(listState(listOf(note("Milk")), query = "zebra", visible = emptyList()), vm) } }
         val hits = compose.onAllNodesWithText("no ", substring = true, ignoreCase = true).fetchSemanticsNodes().size +

@@ -3,7 +3,7 @@ package com.marsglorious.hashnote
 import com.marsglorious.hashnote.data.LengthTags
 import com.marsglorious.hashnote.data.NoteMeta
 import com.marsglorious.hashnote.data.extractMeta
-import com.marsglorious.hashnote.data.searchNotes
+import com.marsglorious.hashnote.data.NoteSearch
 import com.marsglorious.hashnote.ui.editor.swipeCommitDelta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -64,27 +64,33 @@ class CoreLogicTest {
         assertTrue("heading word not a tag", !m.tags.contains("Heading"))
     }
 
-    // ── searchNotes ───────────────────────────────────────────────────────────
-
-    private fun meta(title: String, preview: String = "", label: String? = null, mtime: Long = 0) =
-        NoteMeta("/p/$title.md", "/p", title, preview, mtime, mtime, emptyList(), label)
+    // ── NoteSearch: the one search rule ───────────────────────────────────────
 
     @Test
-    fun searchNotes_ranksTitleOverLabelOverPreview() {
-        val notes = listOf(
-            meta("apple pie", preview = "dessert"),
-            meta("dessert list", preview = "includes apple"),
-            meta("unrelated", preview = "nothing here"),
-        )
-        val res = searchNotes(notes, "apple", 10u).map { it.title }
-        assertEquals(listOf("apple pie", "dessert list"), res)
+    fun noteSearch_needsEveryWord_titleBeatsTagBeatsBody() {
+        val w = NoteSearch.words("Milk  EGGS")
+        assertEquals(null, NoteSearch.score(w, "Shopping", emptyList(), "milk only"))
+        assertEquals(40, NoteSearch.score(w, "Shopping", emptyList(), "eggs and milk"))
+        val title = NoteSearch.score(listOf("paris"), "Paris", emptyList(), "")!!
+        val tag = NoteSearch.score(listOf("paris"), "Trip", listOf("paris"), "")!!
+        val body = NoteSearch.score(listOf("paris"), "Trip", emptyList(), "paris")!!
+        assertTrue(title > tag && tag > body)
     }
 
     @Test
-    fun searchNotes_emptyQueryReturnsNewestFirstWithinLimit() {
-        val notes = listOf(meta("a", mtime = 100), meta("b", mtime = 300), meta("c", mtime = 200))
-        val res = searchNotes(notes, "  ", 2u).map { it.title }
-        assertEquals(listOf("b", "c"), res)
+    fun noteSearch_hashWordMatchesThatTagOnly() {
+        val w = NoteSearch.words("#work")
+        assertTrue(NoteSearch.score(w, "a", listOf("Work"), "") != null)
+        assertEquals(null, NoteSearch.score(w, "a", listOf("homework"), "#homework"))
+        assertEquals(null, NoteSearch.score(w, "work", emptyList(), "work"))
+    }
+
+    @Test
+    fun noteSearch_bodyOnlyHit_showsHighlightedSnippet() {
+        val body = "first line\n" + "filler ".repeat(30) + "the Zebra crossed"
+        val hit = NoteSearch.hit(listOf("zebra"), 20, "/p", "Title", "first line", body)
+        assertTrue(hit.preview, hit.preview.contains("Zebra"))
+        assertEquals("Zebra", hit.previewHighlights.map { hit.preview[it] }.joinToString(""))
     }
 
     // ── swipeCommitDelta ─────────────────────────────────────────────────────

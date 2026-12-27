@@ -150,6 +150,8 @@ fun NoteListScreen(state: UiState, viewModel: AppViewModel, onGrantPermission: (
             when {
                 // Only after the first load completes — never flash "No notes yet" mid-load.
                 nothing && !state.isRefreshing && state.initialLoadComplete -> EmptyNotesPlaceholder()
+                state.query.isNotBlank() && state.searchedQuery == state.query && state.visibleNotes.isEmpty() ->
+                    NoMatches(state.query)
                 state.listMode == ListViewMode.COLLAGE -> CollageGrid(state, viewModel)
                 else -> ListView(state, viewModel)
             }
@@ -271,7 +273,7 @@ private fun ListView(state: UiState, viewModel: AppViewModel) {
                         onDelete = { viewModel.deleteToTrash(row.note.path, row.note.parent) },
                         onPin = { viewModel.togglePin(row.note.path) },
                         onShare = { viewModel.shareNote(row.note) },
-                        onTagClick = { tag -> viewModel.setQuery(tag) },
+                        onTagClick = { tag -> viewModel.setQuery("#$tag") },
                         onSetRating = { rating -> viewModel.setRating(row.note.path, rating) },
                         modifier = itemAnim,
                     )
@@ -801,6 +803,14 @@ private fun EmptyNotesPlaceholder() {
 
 @androidx.compose.runtime.Composable
 internal fun EmptyNotesPlaceholderPreview() = EmptyNotesPlaceholder()
+
+@Composable
+private fun NoMatches(query: String) {
+    Box(Modifier.fillMaxSize().padding(top = 48.dp), contentAlignment = Alignment.TopCenter) {
+        Text("No notes match \u201c${query.trim()}\u201d",
+            color = MdColors.OnSurfaceDim, style = MaterialTheme.typography.bodyMedium)
+    }
+}
 
 private val dateFmt = SimpleDateFormat("d/M/yy, h:mm a", Locale.getDefault())
 private val dateFmtDateOnly = SimpleDateFormat("d/M/yy", Locale.getDefault()).also {

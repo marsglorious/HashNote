@@ -93,7 +93,7 @@ fun CollageGrid(state: UiState, viewModel: AppViewModel) {
                     onDelete = { viewModel.deleteToTrash(note.path, note.parent) },
                     onPin = { viewModel.togglePin(note.path) },
                     onShare = { viewModel.shareNote(note) },
-                    onTagClick = { tag -> viewModel.setQuery(tag) },
+                    onTagClick = { tag -> viewModel.setQuery("#$tag") },
                 )
             }
         }

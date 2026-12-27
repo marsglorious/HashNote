@@ -2,6 +2,7 @@ package com.marsglorious.hashnote.real
 
 import com.marsglorious.hashnote.data.Note
 import com.marsglorious.hashnote.data.NoteRepository
+import com.marsglorious.hashnote.data.SearchHit
 import com.marsglorious.hashnote.viewmodel.SortMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
@@ -90,7 +91,6 @@ class SearchTest : RealStackTest() {
         assertEquals(emptyList<String>(), search(vm, "a_b"))
     }
 
-    @KnownBug("Several words match notes containing ANY of the words, so 'milk eggs' also lists notes that only mention milk")
     @Test fun multipleWords_matchNotesWithAllWords() = test {
         deep("Both.md", "need eggs and also milk")
         deep("MilkOnly.md", "milk only", OLD + 10)
@@ -105,7 +105,6 @@ class SearchTest : RealStackTest() {
         assertTrue(search(vm, "milk eggs").contains("Both"))
     }
 
-    @KnownBug("Results are ordered by date, not by how well they match: a note titled 'Paris' is listed below newer notes that mention Paris once")
     @Test fun bestMatchFirst_titleMatchBeatsPassingMention() = test {
         put("Paris.md", "Trip planning: hotels, trains, museums", OLDER)
         for (i in 1..5) deep("Note $i.md", "passing mention of paris", OLD + i)
@@ -113,7 +112,6 @@ class SearchTest : RealStackTest() {
         assertEquals("Paris", search(vm, "paris").first())
     }
 
-    @KnownBug("Body-only matches are capped at 200 by the index, so common words miss most notes in a large folder")
     @Test fun commonWord_findsEveryMatchingNote_notJust200() = test {
         for (i in 0 until 300) deep("N$i.md", "the meeting went fine $i", OLD + i)
         val vm = newVm(); load(vm)
@@ -138,7 +136,8 @@ class SearchTest : RealStackTest() {
         open(vm, "Pets.md")
         setBody(vm, pad + "we have a parrot\n")
         advanceTimeBy(700); advanceUntilIdle()
-        assertEquals("autosave updates the index", listOf(file("Pets.md").absolutePath), index.query("parrot", 10u).map { it.path })
+        assertEquals("autosave updates the index", listOf(file("Pets.md").absolutePath),
+            repo.search("parrot", vm.uiState.value.tree.notes).map { it.path })
         vm.closeEditor(); advanceUntilIdle()
         assertEquals(listOf("Pets"), search(vm, "parrot"))
     }
@@ -182,7 +181,6 @@ class SearchTest : RealStackTest() {
 
     // ── search stays applied while the list changes underneath ──────────────
 
-    @KnownBug("While searching, any list update (background refresh, pin, sort change) replaces the results with ALL notes, but the search box still shows the query")
     @Test fun searchStaysFiltered_afterBackgroundRefresh() = test {
         put("Apple.md", "fruit", OLD)
         put("Carrot.md", "vegetable", OLD - 1)
@@ -193,7 +191,6 @@ class SearchTest : RealStackTest() {
         assertEquals(listOf("Apple"), vm.visibleTitles())
     }
 
-    @KnownBug("Opening a search result and going back shows ALL notes while the search box still shows the query")
     @Test fun searchStaysFiltered_afterOpeningAResultAndGoingBack() = test {
         put("Apple.md", "fruit", OLD)
         put("Carrot.md", "vegetable", OLD - 1)
@@ -204,7 +201,6 @@ class SearchTest : RealStackTest() {
         assertEquals(listOf("Apple"), vm.visibleTitles())
     }
 
-    @KnownBug("Pinning a note or changing the sort order during a search shows ALL notes")
     @Test fun searchStaysFiltered_afterPinOrSortChange() = test {
         put("Apple.md", "fruit", OLD)
         put("Carrot.md", "vegetable", OLD - 1)
@@ -216,7 +212,6 @@ class SearchTest : RealStackTest() {
         assertEquals(listOf("Apple"), vm.visibleTitles())
     }
 
-    @KnownBug("Deleting a search result makes the list show ALL notes afterwards (same cause: list updates ignore the active search)")
     @Test fun deletingAResultDuringSearch_removesOnlyThatResult() = test {
         put("Apple.md", "fruit", OLD)
         put("Apple pie.md", "dessert", OLD - 1)
@@ -246,9 +241,9 @@ class SearchTest : RealStackTest() {
         put("Mint.md", "herb", OLD - 1)
         // The real repository, with extra latency: short (early) queries take longest.
         val slow = object : NoteRepository(app, index, fs, dispatcher, dispatcher) {
-            override suspend fun search(query: String, fallback: List<Note>, limit: Int): List<Note> {
+            override suspend fun search(query: String, notes: List<Note>): List<SearchHit> {
                 delay(if (query.length < 3) 2_000 else 10)
-                return super.search(query, fallback, limit)
+                return super.search(query, notes)
             }
         }
         val vm = newVm(slow); load(vm)
